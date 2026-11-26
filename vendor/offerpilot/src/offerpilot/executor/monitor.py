@@ -983,12 +983,14 @@ def _open_conversation_from_chat_list(
     *,
     background: bool = True,
     allow_company_only: bool = True,
+    expected_greeting: str = "",
 ) -> str | None:
     """Open conversation from chat list. Matches by name+company, then company-only fallback.
 
     ``allow_company_only=False`` is used before sending a reply: a company-only
     hit may be a different HR at the same company, so it is not good enough.
     Two exact (name+company) hits are equally unsafe and fail as ``ambiguous``.
+    For post-delivery handoff, prefer the unique row showing the sent greeting.
     """
     if stop_requested(config):
         return None
@@ -1021,11 +1023,17 @@ def _open_conversation_from_chat_list(
     (async () => {{
         const items = document.querySelectorAll('li[role=listitem]');
         const exactMatches = [];
+        const greetingMatches = [];
         let companyOnlyMatch = null;
 
         const hrName = {json.dumps(hr_name, ensure_ascii=False)};
         const targetComp = {json.dumps(company, ensure_ascii=False)};
         const allowCompanyOnly = {json.dumps(bool(allow_company_only))};
+        const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
+        const expectedGreeting = normalize({json.dumps(expected_greeting, ensure_ascii=False)});
+        if (expectedGreeting && (location.origin !== 'https://www.zhipin.com' || location.pathname !== '/web/geek/chat')) {{
+            return JSON.stringify({{success: false, error: 'unexpected_chat_page'}});
+        }}
 
         for (const item of items) {{
             const nameEl = item.querySelector('.name-text');
@@ -1041,6 +1049,12 @@ def _open_conversation_from_chat_list(
             if (hrName && name === hrName && (sameCompany || !targetComp)) {{
                 exactMatches.push(item);
             }}
+            if (expectedGreeting && sameCompany) {{
+                const preview = item.querySelector('.last-msg-text, .last-msg, .message-text');
+                if (normalize(preview?.textContent || item.innerText).includes(expectedGreeting)) {{
+                    greetingMatches.push(item);
+                }}
+            }}
 
             // Company-only match (save first match as fallback)
             if (!companyOnlyMatch && sameCompany) {{
@@ -1048,12 +1062,12 @@ def _open_conversation_from_chat_list(
             }}
         }}
 
-        if (exactMatches.length >= 2 && !allowCompanyOnly) {{
+        const preferred = greetingMatches.length ? greetingMatches : exactMatches;
+        if (preferred.length >= 2 && (expectedGreeting || !allowCompanyOnly)) {{
             return JSON.stringify({{success: false, error: 'ambiguous', total: items.length}});
         }}
 
-        const target = exactMatches.length ? exactMatches[0]
-            : (allowCompanyOnly ? companyOnlyMatch : null);
+        const target = preferred[0] || (!expectedGreeting && allowCompanyOnly ? companyOnlyMatch : null);
         if (!target) {{
             return JSON.stringify({{success: false, error: 'conversation_not_found', total: items.length}});
         }}
@@ -1083,6 +1097,9 @@ def _open_conversation_from_chat_list(
 
     try:
         click_result = json.loads(result) if isinstance(result, str) else result
+        if expected_greeting and click_result.get("error") in {"ambiguous", "unexpected_chat_page"}:
+            close_tab(target_id)
+            return None
         if click_result.get("success"):
             if _wait_or_stop(config, 1):
                 close_tab(target_id)

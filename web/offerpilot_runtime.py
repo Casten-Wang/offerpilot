@@ -395,6 +395,15 @@ def start_deliver_task(ids: Any) -> dict[str, Any]:
     if pending_review:
         raise ValueError("部分岗位的招呼语仍在复核中：" + "、".join(pending_review[:3]))
 
+    delivery_config = {
+        **config,
+        "_workbench_job_ids": safe_ids,
+        "_workbench_skip_greeting": True,
+        "_agent_workflow": True,
+    }
+    if len(safe_ids) == 1 and (by_id[safe_ids[0]].get("source_platform") or "boss") == "boss":
+        delivery_config["_workbench_open_sent_conversation"] = open_sent_boss_conversation
+
     def _mark_approved() -> None:
         conn = server.get_db(server.DATA_DIR / "offerpilot.db")
         try:
@@ -408,17 +417,61 @@ def start_deliver_task(ids: Any) -> dict[str, Any]:
         try:
             task = server.task_runner.start(
                 "deliver",
-                {
-                    **config,
-                    "_workbench_job_ids": safe_ids,
-                    "_workbench_skip_greeting": True,
-                    "_agent_workflow": True,
-                },
+                delivery_config,
                 before_start=_mark_approved,
             )
         except TaskAlreadyRunningError as exc:
             raise ValueError(str(exc)) from exc
     return {"task": _safe_task(task), "requested": len(safe_ids)}
+
+
+def open_sent_boss_conversation(job_id: str, stop_event: threading.Event) -> bool:
+    """Open and verify the already-sent BOSS conversation before focusing it."""
+    server = load_backend()
+    from offerpilot.browser.client import RuntimeClient
+    from offerpilot.browser.ownership import browser_execution
+    from offerpilot.executor.sender import _message_delivery_state
+    from offerpilot.platform_safety import TransientPlatformAccessGuard
+
+    db_path = server.DATA_DIR / "offerpilot.db"
+    db = server.get_db(db_path)
+    try:
+        row = db.execute("SELECT * FROM jobs WHERE id=? AND deleted_at IS NULL", (job_id,)).fetchone()
+    finally:
+        db.close()
+    if row is None:
+        return False
+    job = dict(row)
+    greeting = str(job.get("greeting") or "").strip()
+    if ((job.get("source_platform") or "boss") != "boss" or job["status"] not in DELIVERY_SENT_STATUSES
+            or not job.get("company") or not greeting or stop_event.is_set()):
+        return False
+
+    config = _runtime_config(server)
+    config["monitor"] = {**config.get("monitor", {}), "chat_url": BOSS_CHAT_URL}
+    config["_workbench_stop_event"] = stop_event
+    config["_platform_access_guard"] = TransientPlatformAccessGuard(config, "monitor", lambda: server.get_db(db_path))
+    monitor = _monitor()
+    with browser_execution():
+        target_id = monitor._open_conversation_from_chat_list(
+            job, config, allow_company_only=False, expected_greeting=greeting,
+        )
+        if not target_id:
+            return False
+        activated = False
+        try:
+            for _ in range(4):
+                if stop_event.is_set():
+                    break
+                if _message_delivery_state(target_id, greeting) == "delivered":
+                    if not stop_event.is_set():
+                        activated = RuntimeClient().activate_tab(target_id)
+                    break
+                stop_event.wait(0.5)
+            return activated
+        finally:
+            if not activated:
+                monitor.close_tab(target_id)
 
 
 def _resume_info(server: Any, config: dict[str, Any]) -> dict[str, Any]:

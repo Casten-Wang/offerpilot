@@ -100,8 +100,8 @@ class ConversationIdentityTests(unittest.TestCase):
     def test_monitor_only_allows_company_fallback_when_asked(self) -> None:
         source = MONITOR_PY.read_text(encoding="utf-8")
         self.assertIn("allow_company_only: bool = True", source)
-        self.assertIn("exactMatches.length >= 2 && !allowCompanyOnly", source)
-        self.assertIn("allowCompanyOnly ? companyOnlyMatch : null", source)
+        self.assertIn("preferred.length >= 2 && (expectedGreeting || !allowCompanyOnly)", source)
+        self.assertIn("!expectedGreeting && allowCompanyOnly ? companyOnlyMatch : null", source)
         self.assertIn("error: 'ambiguous'", source)
 
     def test_send_reply_disables_the_company_only_fallback(self) -> None:

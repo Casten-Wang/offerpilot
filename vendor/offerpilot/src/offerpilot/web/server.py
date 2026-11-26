@@ -1018,6 +1018,15 @@ def _execute_deliver_batch(task: WorkbenchTask, config: dict) -> None:
 		}
 		raise RuntimeError(f"发送已安全暂停：检测到{reason_labels[stop_reason]}")
 
+	open_conversation = config.get("_workbench_open_sent_conversation")
+	if callable(open_conversation) and len(selected_job_ids) == 1 and sent_count == 1 and not task.stop_requested.is_set():
+		try:
+			opened = open_conversation(selected_job_ids[0], task.stop_requested)
+		except Exception:
+			opened = False
+		task.progress["boss_conversation"] = "opened" if opened else "unavailable"
+		_log(task, "已打开 BOSS 对应岗位会话" if opened else "已发送，暂时无法打开 BOSS 会话")
+
 
 def _execute_greet(task: WorkbenchTask, config: dict) -> None:
 	from offerpilot.ai.greeter import _get_resume_summary, generate_greetings, greeting_config_error

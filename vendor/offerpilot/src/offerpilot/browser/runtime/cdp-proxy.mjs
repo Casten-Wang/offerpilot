@@ -423,6 +423,10 @@ const server = http.createServer(async (req, res) => {
       const resp = await sendCDP('Target.closeTarget', { targetId: q.target });
       sessions.delete(q.target);
       sendJson(res, resp.result || { ok: true });
+    } else if (pathname === '/activate' && req.method === 'POST') {
+      const resp = await sendCDP('Target.activateTarget', { targetId: q.target });
+      if (resp.error) return sendJson(res, { error: 'Could not activate the tab' }, 409);
+      sendJson(res, { ok: true });
     } else if (pathname === '/navigate') {
       const sessionId = await ensureSession(q.target);
       const resp = await sendCDP('Page.navigate', { url: q.url }, sessionId);
