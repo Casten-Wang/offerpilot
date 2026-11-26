@@ -3,7 +3,7 @@
 from contextlib import nullcontext
 from pathlib import Path
 import sys
-from threading import Event
+from threading import Event, get_ident
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -11,11 +11,33 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "web"), str(ROOT / "tools"), str(ROOT / "vendor/offerpilot/src")]
 
 import offerpilot_runtime as runtime
+from offerpilot.executor import monitor
 from offerpilot.web import server as vendor
 from offerpilot.web.tasks import WorkbenchTask
 
 
 class BossDeliveryHandoffTests(unittest.TestCase):
+    def test_sent_chat_load_check_stays_on_the_browser_worker(self):
+        owner_thread = get_ident()
+
+        def wait_for_tab(tab, *, timeout):
+            self.assertEqual(get_ident(), owner_thread)
+            self.assertEqual((tab, timeout), ("tab", 10))
+            return True
+
+        with patch.object(monitor, "_open_monitor_tab", return_value="tab"), patch.object(
+            monitor, "_wait_or_stop", return_value=False,
+        ), patch.object(monitor, "wait_for_load", side_effect=wait_for_tab) as wait, patch.object(
+            monitor, "_wait_for_page_or_stop", side_effect=AssertionError("handoff must keep browser ownership"),
+        ), patch.object(monitor, "_inspect_monitor_page"), patch.object(
+            monitor, "evaluate", return_value={"success": True},
+        ):
+            tab = monitor._open_conversation_from_chat_list(
+                {"company": "虚构公司"}, {}, allow_company_only=False, expected_greeting="虚构招呼语",
+            )
+        wait.assert_called_once()
+        self.assertEqual(tab, "tab")
+
     def test_only_single_workbench_boss_batch_gets_the_handoff(self):
         for platforms in (("boss",), ("zhilian",), ("boss", "boss")):
             with self.subTest(platforms=platforms):

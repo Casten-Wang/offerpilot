@@ -1001,7 +1001,13 @@ def _open_conversation_from_chat_list(
         _record_page_failure_unless_stopped(config)
         return None
 
-    if _wait_or_stop(config, 4) or not _wait_for_page_or_stop(target_id, config, timeout=10):
+    if _wait_or_stop(config, 4):
+        close_tab(target_id)
+        return None
+    # The post-send worker owns the browser. Its child threads cannot use
+    # the browser lock, so keep the bounded load check in the worker.
+    ready = wait_for_load(target_id, timeout=10) if expected_greeting else _wait_for_page_or_stop(target_id, config, timeout=10)
+    if not ready or stop_requested(config):
         close_tab(target_id)
         _record_page_failure_unless_stopped(config)
         return None
