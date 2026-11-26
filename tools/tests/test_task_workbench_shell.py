@@ -88,6 +88,18 @@ class TaskShellStructureTests(unittest.TestCase):
         self.assertIn("wa-input", revise)
         self.assertNotIn("send(", revise)
 
+    def test_inline_resume_save_uses_the_visible_resume_revision(self):
+        save = SCRIPT[SCRIPT.index("  $('draft-save').addEventListener"):SCRIPT.index("  $('draft-review').addEventListener")]
+        self.assertIn("const {resume}=draftArtifacts()", save)
+        self.assertIn("OfferPilotAgent.send", save)
+        self.assertIn("${resume.revision}", save)
+        self.assertNotIn("wa-save", save)
+
+    def test_regenerate_requests_a_new_revision_if_a_draft_exists(self):
+        prepare = SCRIPT[SCRIPT.index("  $('prepare').addEventListener"):SCRIPT.index("  $('add-experience').addEventListener")]
+        self.assertIn("resume||greeting", prepare)
+        self.assertIn("重新生成简历与招呼语草稿，创建新修订", prepare)
+
     def test_inline_delivery_review_only_adds_stricter_gates(self):
         review = section(HTML, "wb-review")
         for element_id in ("wb-review-host", "wb-review-checked", "wb-review-phrase", "wb-review-back"):
@@ -107,6 +119,14 @@ class TaskShellStructureTests(unittest.TestCase):
         self.assertIn("deliveryHost?.()", app)
         self.assertIn("deliveryClosed?.()", app)
         self.assertIn("queue-delivery-results", SCRIPT)
+
+    def test_greeting_review_routes_missing_approval_to_existing_controls(self):
+        review = SCRIPT[SCRIPT.index("  async function reviewGreeting("):SCRIPT.index("  async function handleUI(")]
+        gate = review.index("approval?.status!=='approved'")
+        sync = review.index("confirmed('sync-greeting'")
+        self.assertLess(gate, sync)
+        self.assertIn("queue-pending-panel", review[gate:sync])
+        self.assertIn("jobs-bulk-enqueue", review[gate:sync])
 
     def test_interview_focus_mode_collapses_the_general_chat(self):
         focus = SCRIPT[SCRIPT.index("  function syncInterviewFocus("):SCRIPT.index("  // ---- W03")]

@@ -526,7 +526,7 @@ def get_state() -> dict[str, Any]:
     }
 
 
-def get_jobs(limit: int = 100) -> dict[str, Any]:
+def get_jobs(limit: int = 100, *, include_jd: bool = False) -> dict[str, Any]:
     """Read the vendored SQLite job pool without an HTTP hop."""
     try:
         server = load_backend()
@@ -556,6 +556,8 @@ def get_jobs(limit: int = 100) -> dict[str, Any]:
             for key in allowed
             if key in record and (record[key] is None or isinstance(record[key], (str, int, float, bool)))
         }
+        if include_jd and isinstance(record.get("jd"), str):
+            job["jd"] = record["jd"][:12000]
         try:
             conditions = json.loads(record.get("mandatory_conditions") or "[]")
         except (TypeError, ValueError):

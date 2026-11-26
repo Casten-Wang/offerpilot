@@ -241,6 +241,7 @@ class RuntimeJobsTotalTests(unittest.TestCase):
             "company": "虚构星河科技有限公司",
             "city": "上海",
             "salary": "20-30K",
+            "jd": "负责维护 Python 接口。" * 70,
             "score": 78,
             "score_coverage": 0.9,
             "mandatory_status": "pending",
@@ -253,11 +254,14 @@ class RuntimeJobsTotalTests(unittest.TestCase):
             "offerpilot.db.query_jobs", return_value=([row], 137)
         ) as query:
             result = offerpilot_runtime.get_jobs(limit=100)
-        query.assert_called_once()
+            with_jd = offerpilot_runtime.get_jobs(limit=100, include_jd=True)
+        self.assertEqual(query.call_count, 2)
         self.assertTrue(result["ok"])
         self.assertEqual(result["count"], 1)
         self.assertEqual(result["total"], 137)
         self.assertEqual(result["limit"], 100)
+        self.assertNotIn("jd", result["jobs"][0])
+        self.assertEqual(with_jd["jobs"][0]["jd"], row["jd"])
 
     def test_unavailable_backend_reports_zero_total(self) -> None:
         with patch.object(

@@ -2466,7 +2466,7 @@ def _import_offerpilot_records(store: Store, runtime_jobs: list[dict[str, Any]],
             "posted_at": None,
             "source_channel": platform,
             "source_platform": platform,
-            "raw_text": "",
+            "raw_text": str(source.get("jd") or "")[:12000],
             "score": score,
             "offerpilot_id": job_id,
             "score_raw": raw_score if score is not None else None,
@@ -2502,6 +2502,8 @@ def _import_offerpilot_records(store: Store, runtime_jobs: list[dict[str, Any]],
         if match is not None:
             # Re-imports must reflect the current profile and filter settings.
             match["hard_filter"] = record["hard_filter"]
+            if not match.get("raw_text") and job["raw_text"]:
+                match["raw_text"] = job["raw_text"]
             if revived:
                 restored.append(str(match.get("id") or ""))
             else:
@@ -2573,7 +2575,7 @@ def import_offerpilot_jobs(payload: dict[str, Any]) -> dict[str, Any]:
             raise ApiError("采集结果 id 无效")
         if text not in safe_ids:
             safe_ids.append(text)
-    response = offerpilot_runtime.get_jobs(limit=500)
+    response = offerpilot_runtime.get_jobs(limit=500, include_jd=True)
     if not response.get("ok"):
         raise ApiError(str(response.get("error") or "无法读取采集结果"), 503)
     runtime_jobs = response.get("jobs") or []
@@ -2626,7 +2628,7 @@ def run_offerpilot_pipeline(payload: dict[str, Any]) -> dict[str, Any]:
         if len(raw_ids) > 100:
             raise ApiError("一次最多处理 100 条")
 
-    response = offerpilot_runtime.get_jobs(limit=500)
+    response = offerpilot_runtime.get_jobs(limit=500, include_jd=True)
     if not response.get("ok"):
         raise ApiError(str(response.get("error") or "无法读取采集结果"), 503)
     runtime_jobs = [job for job in response.get("jobs") or [] if isinstance(job, dict)]

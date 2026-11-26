@@ -554,6 +554,7 @@ class SeededDatasetTests(SeededStoreTestCase):
                 "company": "虚构采集公司",
                 "city": "北京",
                 "salary": "20-30k",
+                "jd": "负责维护 Python 接口。",
                 "score": 80,
                 "created_at": "2026-11-14T10:00:00+08:00",
             },
@@ -573,13 +574,17 @@ class SeededDatasetTests(SeededStoreTestCase):
         self.assertEqual(jobs["op-test-1"]["score_raw"], 80)
         self.assertEqual(jobs["op-test-1"]["score_scale"], backend.MATCH_SCORE_SCALE_LABEL)
         self.assertEqual(jobs["op-test-1"]["source_channel"], "boss")
+        self.assertEqual(jobs["op-test-1"]["raw_text"], "负责维护 Python 接口。")
         self.assertIsNone(jobs["op-test-2"]["score"])
 
         duplicate = backend._import_offerpilot_records(store, [
-            {"id": "op-test-1", "title": "AI 产品经理", "company": "虚构采集公司", "city": "北京", "score": 80},
+            {"id": "op-test-1", "title": "AI 产品经理", "company": "虚构采集公司", "city": "北京", "score": 80,
+             "jd": "另一版岗位正文。"},
         ], ["op-test-1"])
         self.assertEqual(duplicate["added"], [])
         self.assertEqual(duplicate["duplicates"], 1)
+        stored = next(job for job in store.jobs() if job.get("offerpilot_id") == "op-test-1")
+        self.assertEqual(stored["raw_text"], "负责维护 Python 接口。")
 
     def test_offerpilot_reimport_backfills_score_on_existing_unscored_row(self):
         store = backend.get_store("user")
@@ -596,12 +601,15 @@ class SeededDatasetTests(SeededStoreTestCase):
         self.assertIsNone(before["score"])
 
         # Re-import after scoring: the existing row must pick up the score.
-        result = backend._import_offerpilot_records(store, [dict(base, id="op-backfill-1", score=61)], ["op-backfill-1"])
+        result = backend._import_offerpilot_records(
+            store, [dict(base, id="op-backfill-1", score=61, jd="负责分析产品使用数据。")], ["op-backfill-1"]
+        )
         self.assertEqual(result["added"], [])
         self.assertEqual(result["duplicates"], 1)
         after = next(job for job in store.jobs() if job.get("offerpilot_id") == "op-backfill-1")
         self.assertEqual(after["score"], 61)
         self.assertEqual(after["score_raw"], 61)
+        self.assertEqual(after["raw_text"], "负责分析产品使用数据。")
         self.assertEqual(len([job for job in store.jobs() if job.get("offerpilot_id") == "op-backfill-1"]), 1)
 
     def test_offerpilot_import_ignores_mode_and_rejects_unknown_ids(self):
@@ -622,7 +630,7 @@ class SeededDatasetTests(SeededStoreTestCase):
         self.assertEqual(len(result["added"]), 1)
         imported = next(job for job in backend.get_store("user").jobs() if job.get("offerpilot_id") == "op-test-1")
         self.assertEqual(imported["company"], "虚构公司")
-        get_jobs.assert_called_once_with(limit=500)
+        get_jobs.assert_called_once_with(limit=500, include_jd=True)
         with self.assertRaises(backend.ApiError):
             backend.import_offerpilot_jobs({"data_mode": "user", "ids": []})
         with self.assertRaises(backend.ApiError):

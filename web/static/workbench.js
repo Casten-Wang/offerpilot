@@ -373,6 +373,7 @@
   function renderDraft(){
     const {snap,resume,greeting}=draftArtifacts(),panel=$('draft');
     const has=Boolean(resume||greeting),checkFailed=window.OfferPilotAgent?.hasSemanticFailure?.();panel.hidden=!has;
+    const active=['queued','running','committing','stopping'].includes(snap?.status);
     $('application-lede').textContent=checkFailed
       ?`本次生成未通过事实核验；${has?'原有草稿已保留':'目前没有可复核的新草稿'}。请先按任务对话中的反馈修正并重新核验。`
       :has?'草稿已生成。选中一段文字可以针对它提修改；修改由助手完成并保留事实来源。':'选择目标岗位和已确认经历，助手会准备简历与招呼语草稿。';
@@ -406,7 +407,7 @@
     const saved=(snap.saved_versions || []).length;
     $('draft-state').textContent=art?`${draftTab==='resume'?'简历':'招呼语'}修订 ${art.revision}${saved?` / 已保存 ${saved} 个正式版本`:''}`:'';
     $('draft-save').hidden=draftTab!=='resume'||!resume;
-    $('draft-save').disabled=Boolean(checkFailed);
+    $('draft-save').disabled=active||Boolean(checkFailed);
     const job=jobById(snap.job_id);
     $('draft-review').disabled=!greeting||Boolean(checkFailed);
     $('draft-review').textContent=checkFailed?'等待事实核验通过':'核对完成，去复核申请 →';
@@ -811,6 +812,17 @@
     panel.append(button('复制文案',()=>navigator.clipboard.writeText(artifact.text)));
     const job=(state.snapshot?.jobs || []).find(j=>String(j.id)===snapshot.job_id);
     if(!job?.offerpilot_id){panel.append(node('p','这个岗位没有关联平台采集记录，可复制文案用于人工申请。'));return;}
+    const approval=(state.snapshot?.queue || []).find(row=>String(row.id)===snapshot.job_id);
+    if(approval?.status!=='approved'){
+      if(approval?.status==='pending'){
+        panel.append(node('p','岗位还在待确认队列，请先通过审批。'));
+        panel.append(button('去确认岗位',()=>navigate('queue',{anchor:'queue-pending-panel'})));
+      }else{
+        panel.append(node('p','请先把目标岗位加入申请队列。'));
+        panel.append(button('去岗位池加入队列',()=>navigate('jobs',{legacy:true,anchor:'jobs-bulk-enqueue'})));
+      }
+      return;
+    }
     panel.append(node('p','确认后将此稿同步为目标岗位的发送文案，再进入最终发送复核。此步不会发送消息。'));
     panel.append(button('确认同步并继续复核',async()=>{
       const result=await confirmed('sync-greeting',{conversation_id:sid,artifact_id:artifactId});
@@ -885,7 +897,10 @@
   document.querySelectorAll('[data-wb-draft]').forEach(b=>b.addEventListener('click',()=>{draftTab=b.dataset.wbDraft;renderDraft();}));
   document.addEventListener('selectionchange',onDraftSelection);
   $('draft-revise-button').addEventListener('click',reviseSelection);
-  $('draft-save').addEventListener('click',()=>document.getElementById('wa-save').click());
+  $('draft-save').addEventListener('click',()=>guard(async()=>{
+    const {resume}=draftArtifacts();if(!resume)return;
+    await window.OfferPilotAgent.send({text:`请保存当前简历修订 ${resume.revision}`});
+  },$('draft-save')));
   $('draft-review').addEventListener('click',()=>guard(draftToReview,$('draft-review')));
   for(const type of ['input','change'])for(const id of ['review-checked','review-phrase'])$(id).addEventListener(type,()=>updateDeliveryStartState());
   $('review-back').addEventListener('click',()=>{if(!state.queueDeliveryBusy)closeDeliveryModal();navigate('application');});
@@ -927,7 +942,11 @@
     const selected=openContext();
     if(!selected?.job_id){notice('请先选择一个目标岗位，或录入 JD。');$('context-job').focus();return;}
     if(!selected?.material_id){notice('请先选择一份已确认经历，或点击补充经历。');$('context-material').focus();return;}
-    await window.OfferPilotAgent.send({text:'为当前选定的岗位和已确认经历准备简历与招呼语草稿'});
+    const {resume,greeting}=draftArtifacts();
+    const text=resume||greeting
+      ?'请根据当前岗位、最新岗位原文和已确认经历，重新生成简历与招呼语草稿，创建新修订。'
+      :'为当前选定的岗位和已确认经历准备简历与招呼语草稿';
+    await window.OfferPilotAgent.send({text});
   },$('prepare')));
   $('add-experience').addEventListener('click',()=>openCapability('experience'));$('add-job').addEventListener('click',()=>openCapability('jobs'));
   $('detailed-experience').addEventListener('click',()=>openCapability('experience_details'));
