@@ -11,12 +11,42 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "web"), str(ROOT / "tools"), str(ROOT / "vendor/offerpilot/src")]
 
 import offerpilot_runtime as runtime
-from offerpilot.executor import monitor
+from offerpilot.executor import monitor, sender
 from offerpilot.web import server as vendor
 from offerpilot.web.tasks import WorkbenchTask
 
 
 class BossDeliveryHandoffTests(unittest.TestCase):
+    def test_sender_waits_for_the_job_page_and_stops_at_a_platform_challenge(self):
+        url = "https://www.zhipin.com/job_detail/confirmed.html"
+        checks = iter((None, {"success": False, "error": "job_page_loading"},
+                       {"success": False, "error": "captcha"}))
+        with patch.object(sender, "evaluate", side_effect=lambda *_: next(checks)) as evaluate, patch.object(
+            sender, "_sleep_or_stop", return_value=False,
+        ) as wait:
+            result = sender._click_chat_button("tab", None, attempts=5, job_url=url)
+        self.assertEqual(result["error"], "captcha")
+        self.assertEqual(evaluate.call_count, 3)
+        self.assertEqual(wait.call_count, 2)
+
+    def test_precontact_failure_preserves_stop_and_detailed_errors(self):
+        job = {"source_platform": "boss", "url": "https://www.zhipin.com/job_detail/confirmed.html"}
+        cases = {"no_response": "boss_page_read_failed", "job_page_loading": "job_page_loading", "stopped": "stopped",
+                 "job_page_wrong_target": "job_page_wrong_target", "login_required": "login_required", "captcha": "captcha"}
+        for source, expected in cases.items():
+            with self.subTest(error=source), patch.object(sender, "get_page_targets", return_value=[]), patch.object(
+                sender, "new_tab", return_value="tab",
+            ), patch.object(sender, "close_tab") as close, patch.object(
+                sender, "_click_chat_button", return_value={"success": False, "error": source, "skip_backoff": True},
+            ), patch.object(sender, "_handle_greet_popup") as submit:
+                result, tab = sender._send_greeting_once(job, "虚构招呼语", {"browse_before_greet": False})
+                self.assertIsNone(tab)
+                self.assertFalse(result["success"])
+                self.assertEqual(result["error"], expected)
+                self.assertEqual(result["skip_backoff"], source != "captcha")
+                close.assert_called_once_with("tab")
+                submit.assert_not_called()
+
     def test_sent_chat_load_check_stays_on_the_browser_worker(self):
         owner_thread = get_ident()
 

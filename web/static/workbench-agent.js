@@ -4,6 +4,7 @@
   const $ = name => document.getElementById(`wa-${name}`);
   if (!$('panel')) return;
   const labels = {idle:'准备开始',queued:'准备中',running:'处理中',committing:'正在保存',waiting_input:'需要补充信息',waiting_approval:'待你确认',completed:'已完成',failed:'处理失败',stopping:'正在停止',stopped:'已停止'};
+  const conversationLabel = value => window.OfferPilotWorkbench?.taskStatus(value) || labels[value?.status] || '准备开始';
   function friendlyText(text) {
     if(text==='所选项目表述已确认并冻结，可继续生成申请草稿。')return '这些经历已确认并保存，可以用来生成简历和招呼语。';
     if(text==='正在依据原文整理项目背景、本人职责与简历表述')return '正在整理项目背景和你实际做过的工作';
@@ -13,18 +14,51 @@
   let mode = state.mode, current = null, sessions = [], events = [], busy = false, epoch = 0, timer = null, selectedArtifact = null;
   let submitted = null, composing = false, compositionEnded = 0;
   let stream = null, streamSession = null, followMessages = true, eventsSnapshot = '';
+  let recommendationsSnapshot = '';
   let noteTimer = null, noteSnapshot = '', noteEpoch = 0;
+  let loadingHistoryLabels = false;
   let materialSubmission = null, materialSubmitting = false, availableMaterials = [];
   let materialSnapshot = '', retrySubmission = null;
   let contextChanges = Promise.resolve();
-  let workspaceOverview = null, guiMilestone = null;
-  const storage = {get(key) { try {return localStorage.getItem(key);} catch {return null;} }, set(key,value) { try {localStorage.setItem(key,value);} catch {} }};
+  let workspaceOverview = null, guiMilestone = null, progressEpoch = 0;
+  const storage = {
+    get(key) { try {return localStorage.getItem(key);} catch {return null;} },
+    set(key,value) { try {localStorage.setItem(key,value);} catch {} },
+    remove(key) { try {localStorage.removeItem(key);} catch {} },
+  };
   const key = suffix => `offerpilot.workbench.${mode}.${suffix}`;
   const active = () => ['queued','running','committing','stopping'].includes(current?.status);
   const node = (tag,text,cls) => {const n=document.createElement(tag); if(text!==undefined)n.textContent=String(text); if(cls)n.className=cls; return n;};
   function button(text,fn) {const b=node('button',text,'button button-quiet button-small');b.type='button';b.addEventListener('click',()=>run(fn));return b;}
   function notice(text) {$('notice').textContent=text || '';}
   function keepInput() {storage.set(key(`draft.${current?.id || 'new'}`),$('input').value);}
+  const goalTitle=text=>String(text || '').trim().replace(/\s+/g,' ').slice(0,60);
+  const genericTitle=title=>!title||['新的求职目标','求职任务'].includes(title);
+  const firstGoal=snapshot=>goalTitle(snapshot.messages?.find(message=>message.role==='user')?.text);
+  function taskTitle(snapshot){
+    if(!snapshot)return '新的求职目标';
+    if(!genericTitle(snapshot.title))return snapshot.title;
+    const job=(state.snapshot?.mode===mode?state.snapshot.jobs:[])?.find(row=>String(row.id)===snapshot.job_id)
+      || snapshot.artifacts?.find(row=>row.job_snapshot?.id===snapshot.job_id)?.job_snapshot;
+    return [job?.company,job?.title].filter(Boolean).join(' / ') || snapshot.goal || firstGoal(snapshot) || '未填写目标的任务';
+  }
+  async function loadHistoryLabels(){
+    if(loadingHistoryLabels)return;
+    const older=sessions.filter(s=>genericTitle(s.title)&&!s.messages&&!Object.hasOwn(s,'goal'));
+    if(!older.length)return;
+    const ticket=epoch;loadingHistoryLabels=true;
+    try{
+      for(const summary of older){
+        if(ticket!==epoch)return;
+        try{
+          const detail=await api(`/conversations/${summary.id}`);
+          const index=sessions.indexOf(summary);
+          if(index!==-1)sessions[index]={...summary,job_id:detail.job_id,goal:taskTitle(detail)};
+        }catch{if(ticket!==epoch)return;}
+      }
+      window.dispatchEvent(new CustomEvent('offerpilot:agent-sessions'));
+    }finally{loadingHistoryLabels=false;}
+  }
   function tab(name) {
     // 02 对话助理是独立页面，只有对话面板；云端首页的「流程总览」页签未接入，缺失的元素直接跳过。
     if(!$('overview')||!$('tab-overview'))return;
@@ -38,9 +72,9 @@
       ...(payload===undefined?{}:{body:JSON.stringify(payload)})});}catch{throw new Error('无法连接本机 Agent，请确认服务已启动后重试；未提交的材料仍保留。');}
     const data=await r.json(); if(ticket!==epoch)throw new Error('会话范围已切换');if(!r.ok)throw new Error(data.error || `请求失败 (${r.status})`);return data;
   }
-  async function run(fn) {
+  async function run(fn,{propagate=false}={}) {
     if(busy)return;busy=true;controls();const ticket=epoch;
-    try {await fn();} catch(error) {if(ticket===epoch)notice(error.message);} finally {if(ticket===epoch){busy=false;controls();}}
+    try {await fn();} catch(error) {if(propagate)throw error;if(ticket===epoch)notice(error.message);} finally {if(ticket===epoch){busy=false;controls();}}
   }
   function controls() {
     $('new').disabled=busy;
@@ -48,7 +82,7 @@
     $('upload').disabled=busy || active() || mode!=='user';
     $('stop').disabled=busy || !current || !['queued','running','waiting_approval'].includes(current.status);
     $('save').disabled=busy || active() || !current?.artifacts?.length || mode!=='user';
-    $('status').textContent=labels[current?.status] || '准备开始';
+    $('status').textContent=conversationLabel(current);
     $('status').dataset.state=current?.status || 'idle';
     $('stop').hidden=!active() && current?.status!=='waiting_approval';
     $('send').hidden=active();
@@ -64,6 +98,8 @@
     $('upload').textContent=materialSubmitting || (materialRun&&active())?'正在整理…':'整理并预览';
     renderMaterialProgress();
     $('approval').querySelectorAll('button').forEach(b=>{b.disabled=busy || active();});
+    $('recommendations').querySelectorAll('button').forEach(b=>{b.disabled=busy || active();});
+    $('guidance').querySelectorAll('button').forEach(b=>{b.disabled=busy || active();});
     $('recommendations').querySelectorAll('button').forEach(b=>{b.disabled=busy || active();});
     $('guidance').querySelectorAll('button').forEach(b=>{b.disabled=busy || active();});
     $('gui-sync').querySelectorAll('button').forEach(b=>{b.disabled=busy || active();});
@@ -98,16 +134,20 @@
   }
   async function executeGuidance(item) {
     if(!item)return;
+    if(item.kind==='greeting_review'){
+      if(window.OfferPilotWorkbench?.enabled)await window.OfferPilotWorkbench.reviewGreeting(current?.id,item.artifact_id);
+      else{
+        selectedArtifact=item.artifact_id;$('artifact').value=selectedArtifact;renderArtifact();showResults();
+      }
+      return;
+    }
     if(item.kind==='prompt'){await send({text:item.text});return;}
     if(item.kind==='compose'){
       $('input').value=item.prefill || '';
       if(item.placeholder)$('input').placeholder=item.placeholder;
       keepInput();resizeInput();controls();$('input').focus();return;
     }
-    if(item.kind==='material'){
-      if(window.OfferPilotWorkbench?.enabled){await window.OfferPilotWorkbench.open('experience');return;}
-      $('material-form').hidden=false;$('toggle-material').setAttribute('aria-expanded','true');$('material-name').focus();return;
-    }
+    if(item.kind==='material'){showChatMaterial(true);$('material-name').focus();return;}
     if(item.kind==='capability'){
       if(window.OfferPilotWorkbench?.enabled){await window.OfferPilotWorkbench.open(item.capability,item);return;}
       showView(item.capability);
@@ -123,12 +163,13 @@
     return b;
   }
   function semanticFailureMessage() {
+    if(current?.progress?.draft_check_failed===false)return '';
     const last=[...(current?.messages || [])].reverse().find(message=>message.role==='assistant');
     const text=String(friendlyText(last?.text) || '');
     return /草稿的语义核对未通过|语义核对未通过/.test(text)?text:'';
   }
   function renderGuidance() {
-    const box=$('guidance'),failure=current?.messages?.length&&!active()?semanticFailureMessage():'';
+    const box=$('guidance'),failure=current?.messages?.length&&!current.progress?.comprehensive_session_id&&!active()?semanticFailureMessage():'';
     box.replaceChildren();box.classList.toggle('is-error',Boolean(failure));
     if(failure){
       box.hidden=false;box.setAttribute('role','alert');
@@ -143,7 +184,8 @@
       return;
     }
     box.removeAttribute('role');
-    const items=(current?.messages?.length&&!active())?(current?.guidance || []):[];
+    const hasTask=Boolean(current?.messages?.length||current?.job_id||current?.material_id||current?.progress?.comprehensive_session_id);
+    const items=hasTask&&!active()?(current.guidance || []):[];
     box.hidden=!items.length;
     if(!items.length)return;
     const head=node('div',undefined,'wa-guidance-head');
@@ -151,6 +193,20 @@
     const row=node('div',undefined,'wa-guidance-actions');
     items.forEach(item=>row.append(guideButton(item)));
     box.append(head,row);
+  }
+  async function refreshTaskProgress(sid) {
+    const snapshot=current;
+    if(snapshot?.id!==sid)return;
+    const ticket=++progressEpoch;
+    const stillCurrent=()=>current===snapshot&&ticket===progressEpoch;
+    try {
+      const view=await api(`/conversations/${sid}`);
+      if(!stillCurrent())return;
+      Object.assign(current,{progress:view.progress,guidance:view.guidance,
+        resume_version_id:view.resume_version_id,saved_versions:view.saved_versions});
+      renderGuidance();
+      window.dispatchEvent(new CustomEvent('offerpilot:agent',{detail:{snapshot:current,animate:false}}));
+    } catch(error) {if(stillCurrent())notice(error.message);}
   }
   function renderGuiSync() {
     const box=$('gui-sync');box.replaceChildren();
@@ -164,7 +220,10 @@
   }
   function renderSessions() {
     $('session-list').replaceChildren();
-    sessions.forEach(s=>{const b=button(s.title,()=>open(s.id));b.className='wa-session';b.setAttribute('aria-current',String(current?.id===s.id));b.append(node('small',labels[s.status] || s.status));$('session-list').append(b);});
+    sessions.forEach(s=>{
+      const b=button(taskTitle(s),async()=>{await open(s.id);if(current?.id===s.id)window.OfferPilotWorkbench?.recordTask();});
+      b.className='wa-session';b.setAttribute('aria-current',String(current?.id===s.id));b.append(node('small',conversationLabel(s)));$('session-list').append(b);
+    });
   }
   function reveal(target,text,animate) {
     if(!animate || matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.dataset.reduceMotion==='true') {target.append(document.createTextNode(text));return;}
@@ -190,6 +249,7 @@
     }
     panel.querySelector('.wa-welcome')?.remove();
     const messages=[...current.messages], partial=current.streaming_message;
+    let newAssistantText=false;
     if(partial?.text)messages.push({role:'assistant',text:partial.text,streaming:true,stage:partial.stage});
     messages.forEach((m,index)=>{
       let row=panel.children[index];
@@ -198,22 +258,54 @@
       if(row.querySelector('strong').textContent!==label)row.querySelector('strong').textContent=label;
       row.setAttribute('aria-busy',String(Boolean(m.streaming)));
       const body=row.querySelector('p'), previous=body.textContent, text=String(friendlyText(m.text) || '');
-      if(previous!==text){if(text.startsWith(previous))reveal(body,text.slice(previous.length),animate&&m.role!=='user');else{body.replaceChildren();reveal(body,text,animate&&m.role!=='user');}}
+      if(previous!==text){
+        if(m.role==='assistant'&&text)newAssistantText=true;
+        if(text.startsWith(previous))reveal(body,text.slice(previous.length),animate&&m.role!=='user');
+        else{body.replaceChildren();reveal(body,text,animate&&m.role!=='user');}
+      }
     });
     while(panel.children.length>messages.length)panel.lastElementChild.remove();
-    if(followMessages)panel.scrollTop=panel.scrollHeight;
-    $('jump').hidden=followMessages;
+    if(followMessages){scrollToLatest();$('jump').hidden=true;}
+    else if(animate&&newAssistantText)$('jump').hidden=false;
+  }
+  function scrollToLatest() {
+    const scroll=$('thread-scroll');scroll.scrollTop=scroll.scrollHeight;
   }
   function renderJobs() {
-    $('recommendations').replaceChildren();
-    (current?.recommendations || []).forEach(item=>{
-      const job=item.job, section=node('section',undefined,'wa-job');
-      section.append(node('h4',`${job.company} / ${job.title}`),node('small',`${job.city || '城市未提供'}　来源：${job.source_channel || '未提供'}　现有评分：${job.score ?? '未评分'}`),node('p',item.reason));
-      if(item.gaps?.length)section.append(node('p','待补充：'+item.gaps.join('；')));
-      if(job.risk?.level && job.risk.level!=='low')section.append(node('p',`岗位风险：${job.risk.level==='high'?'高风险，不能入队':'需要核实'}`));
-      section.append(button(current.job_id===job.id?'已选此岗位':'为此岗位准备材料',()=>send({text:'为选定岗位准备简历和招呼语草稿',job_id:job.id})));
-      $('recommendations').append(section);
-    });
+    const box=$('recommendations'),items=current?.recommendations || [];
+    const snapshot=JSON.stringify([current?.id,current?.job_id,items]);
+    if(snapshot===recommendationsSnapshot)return;
+    const taskId=current?.id || '';
+    const expanded=box.dataset.taskId===taskId?box.querySelector('details[open]')?.dataset.jobId:null;
+    const newList=items.length>0&&(box.dataset.taskId!==taskId||box.childElementCount!==items.length||
+      items.some((item,index)=>box.children[index]?.dataset.jobId!==String(item.job.id)));
+    recommendationsSnapshot=snapshot;box.dataset.taskId=taskId;
+    box.replaceChildren(...items.map(item=>{
+      const job=item.job, card=node('details',undefined,'wa-job');
+      card.name='wa-recommended-job';card.dataset.jobId=job.id;card.open=expanded===job.id;
+      const header=node('summary',undefined,'wa-job-summary'),identity=node('span',undefined,'wa-job-identity');
+      const company=[job.company,job.city].filter(Boolean).join(' · ');
+      identity.append(node('strong',job.title || '岗位'));
+      if(company)identity.append(node('small',company));
+      header.append(identity,node('span','岗位详情','wa-job-disclosure'));
+      const body=node('div',undefined,'wa-job-body'),intro=node('div',undefined,'wa-job-intro');
+      intro.append(node('strong','匹配摘要'),button('为此岗位准备材料',()=>send({
+        text:'为选定岗位准备简历和招呼语草稿',job_id:job.id
+      })));
+      body.append(intro);
+      if(item.reason)body.append(node('p',item.reason));
+      if(item.gaps?.length)body.append(node('p','待核实 · '+item.gaps.join('；'),'wa-job-secondary'));
+      if(job.risk?.level&&job.risk.level!=='low')body.append(node('p',job.risk.level==='high'?'高风险，不能加入申请队列':'岗位风险需要核实','wa-job-secondary'));
+      const source={boss:'BOSS 直聘',manual_paste:'手动录入'}[job.source_channel];
+      const meta=[job.salary_text,source,
+        job.score==null?'':`岗位池评分 ${job.score}`].filter(Boolean);
+      if(meta.length)body.append(node('p',meta.join(' · '),'wa-job-secondary'));
+      const jd=node('div',undefined,'wa-job-original');
+      jd.append(node('strong','JD 原文'),node('p',job.raw_text?.trim() || '这个岗位未保存 JD 原文。','wa-job-jd'));
+      body.append(jd);card.append(header,body);
+      return card;
+    }));
+    return newList;
   }
   function renderContext() {
     $('context').replaceChildren(node('span',mode==='user'?'本机资料':'演示数据','wa-context-scope'));
@@ -225,9 +317,16 @@
   }
   function renderApproval() {
     const panel=$('approval'), pending=current?.pending;panel.replaceChildren();panel.hidden=!pending;if(!pending)return;
-    if(pending.kind==='confirm_material')$('material-approval-slot').append(panel);else $('material-progress').before(panel);
-    panel.append(node('h4',{save_resume:'核对你的简历',save_profile:'核对你的个人资料',confirm_material:'核对你的经历内容'}[pending.kind] || '核对本次操作'));
-    if(pending.kind==='save_resume')panel.append(node('p',`即将保存修订 ${pending.preview.revision}，旧版本保留。`),node('pre',pending.preview.text));
+    const sid=current.id;
+    if(pending.kind==='save_resume'&&window.OfferPilotWorkbench?.enabled)document.getElementById('wb-resume-approval-slot').append(panel);
+    else if(pending.kind==='confirm_material')$('material-approval-slot').append(panel);
+    else $('material-progress').before(panel);
+    panel.append(node('h4',{save_resume:'复核并保存简历',save_profile:'核对你的个人资料',confirm_material:'核对你的经历内容'}[pending.kind] || '核对本次操作'));
+    if(pending.kind==='save_resume'){
+      const job=current.artifacts?.find(a=>a.id===pending.preview.artifact_id)?.job_snapshot;
+      panel.append(node('p',[taskTitle(current),job?.company,job?.title].filter(Boolean).join(' / ')),
+        node('p',`即将保存修订 ${pending.preview.revision}，旧版本保留。`),node('pre',pending.preview.text));
+    }
     if(pending.kind==='confirm_material') {
       (pending.preview.claims || []).forEach((c,index)=>{const label=node('label',undefined,'wa-check'),input=document.createElement('input');input.type='checkbox';input.value=c.claim_id;input.checked=false;input.dataset.waClaim='true';label.append(input,node('span',`${index+1}. ${c.text}`));panel.append(label);});
       panel.append(node('p','请勾选与你实际经历一致的内容，确认后保存。'));
@@ -239,11 +338,14 @@
       }
       panel.append(node('p','技能：'+[...(p.skills?.tools || []),...(p.skills?.strengths || [])].join('、')));
     }
-    panel.append(button({save_resume:'确认并保存简历',save_profile:'确认并保存资料',confirm_material:'确认并保存经历'}[pending.kind] || '确认并保存',async()=>{
+    async function decide(approved){
+      if(current?.id!==sid||current?.pending?.id!==pending.id||panel.closest('[hidden]'))return;
       const claimIds=[...panel.querySelectorAll('[data-wa-claim]:checked')].map(i=>i.value);
-      if(pending.kind==='confirm_material'&&!claimIds.length)throw new Error('请至少勾选一项你实际做过的工作');
-      await accept(await api(`/conversations/${current.id}/approvals`,{approval_id:pending.id,approved:true,...(pending.kind==='confirm_material'?{claim_ids:claimIds}:{})}));
-    }),button('不提交，保留草稿',async()=>accept(await api(`/conversations/${current.id}/approvals`,{approval_id:pending.id,approved:false}))));
+      if(approved&&pending.kind==='confirm_material'&&!claimIds.length)throw new Error('请至少勾选一项你实际做过的工作');
+      await accept(await api(`/conversations/${sid}/approvals`,{approval_id:pending.id,approved,...(approved&&pending.kind==='confirm_material'?{claim_ids:claimIds}:{})}));
+    }
+    panel.append(button({save_resume:'确认并保存简历',save_profile:'确认并保存资料',confirm_material:'确认并保存经历'}[pending.kind] || '确认并保存',()=>decide(true)),
+      button('不提交，保留草稿',()=>decide(false)));
   }
   function artifact() {return current?.artifacts?.find(a=>a.id===selectedArtifact);}
   function materialResult() {
@@ -296,8 +398,11 @@
     $('document').replaceChildren();
     String(text || '').split('\n').forEach(line=>{const heading=/^(#{1,3}) (.*)$/.exec(line);if(heading)$('document').append(node(`h${heading[1].length}`,heading[2]));else if(line.trim())$('document').append(node('p',line.startsWith('- ')?`• ${line.slice(2)}`:line));});
   }
-  function showResults(show=true) {
-    if(window.OfferPilotWorkbench?.enabled){window.OfferPilotWorkbench.showArtifact(show);return;}
+  function showResults(show=true,{automatic=false}={}) {
+    if(show&&selectedArtifact==='material'&&$('material-result').parentElement===$('inline-material-review')){
+      $('inline-material-review').open=true;return;
+    }
+    if(window.OfferPilotWorkbench?.enabled){window.OfferPilotWorkbench.showArtifact(show,{automatic});return;}
     $('results').hidden=!show;$('panel').classList.toggle('wa-has-results',show);$('panel').classList.toggle('wa-mobile-results',show);
   }
   function renderArtifact() {
@@ -341,18 +446,25 @@
     $('process').hidden=!rows.length;
   }
   function render(animate=false) {
-    $('title').textContent=current?.title || '新的求职目标';renderMessages(animate);renderGuidance();renderGuiSync();renderJobs();renderContext();renderApproval();renderArtifacts();renderEvents();renderSessions();controls();
+    $('title').textContent=taskTitle(current);renderMessages(animate);renderGuidance();renderGuiSync();
+    const newList=renderJobs();
+    renderContext();renderApproval();renderArtifacts();renderEvents();renderSessions();controls();
+    if(followMessages&&newList){
+      const scroll=$('thread-scroll');
+      scroll.scrollTop+=$('recommendations').getBoundingClientRect().top-scroll.getBoundingClientRect().top;
+    }else if(followMessages)scrollToLatest();
   }
   async function accept(value,animate=true) {
     const grew=(value.artifacts?.length || 0)>(current?.artifacts?.length || 0);
     const materialReady=value.material_run?.preview && (value.id!==current?.id || value.material_run?.run_id!==current?.material_run?.run_id || !current?.material_run?.preview);
     const legacyReady=!value.material_run&&value.pending?.kind==='confirm_material'&&value.pending?.id!==current?.pending?.id;
     current=value;storage.set(key('conversation'),value.id);sessions=sessions.filter(s=>s.id!==value.id);sessions.unshift(value);
-    if(grew){selectedArtifact=value.artifacts.at(-2)?.id;$('artifact').value='';if(animate||!window.OfferPilotWorkbench?.enabled)showResults();}
-    if(materialReady||legacyReady){selectedArtifact='material';$('artifact').value='';if(animate||!window.OfferPilotWorkbench?.enabled)showResults();}
+    if(grew){selectedArtifact=value.artifacts.at(-2)?.id;$('artifact').value='';}
+    if(materialReady||legacyReady){selectedArtifact='material';$('artifact').value='';}
     if(animate&&!['queued','running','committing','stopping'].includes(value.status))$('process').open=false;
     if(value.material_run?.status==='failed'&&value.material_run?.run_id===value.run_id)$('process').open=true;
     render(animate);schedule();
+    if((grew||materialReady||legacyReady)&&(animate||!window.OfferPilotWorkbench?.enabled))showResults(true,{automatic:true});
     window.dispatchEvent(new CustomEvent('offerpilot:agent',{detail:{snapshot:value,animate}}));
   }
   function closeStream() {stream?.close();stream=null;streamSession=null;clearTimeout(timer);}
@@ -379,36 +491,56 @@
     source.addEventListener('unavailable',fallback);source.onerror=fallback;
   }
   async function poll() {if(!current)return;const sid=current.id,ticket=epoch;try{const data=await api(`/conversations/${sid}/events?after=${events.at(-1)?.cursor || 0}`);if(ticket===epoch&&current?.id===sid)await receive(data);}catch(error){if(ticket===epoch){notice(error.message);timer=setTimeout(poll,3000);}}}
-  async function open(sid) {
-    keepInput();closeStream();const ticket=epoch;const data=await api(`/conversations/${sid}/events?after=0`);if(ticket!==epoch)return;
+  async function open(sid,{restore=false}={}) {
+    if(!restore)keepInput();
+    closeStream();const ticket=epoch;const data=await api(`/conversations/${sid}/events?after=0`);if(ticket!==epoch)return;
+    if(current?.id!==sid)resetMaterialForm();
     current=null;selectedArtifact=null;guiMilestone=null;events=data.events;$('messages').replaceChildren();followMessages=true;await accept(data.view,false);$('input').value=storage.get(key(`draft.${sid}`)) || '';resizeInput();submitted=null;notice('');
   }
-  async function ensureConversation() {
-    if(current)return;const title=$('input').value.trim().slice(0,60) || '新的求职目标';await accept(await api('/conversations',{title}));
+  async function ensureConversation(goal=$('input').value) {
+    if(current)return;const title=goalTitle(goal) || '新的求职目标';await accept(await api('/conversations',{title}));
+    window.OfferPilotWorkbench?.recordTask(true);
   }
-  async function send(override={}) {
+  function canRetry(text,fromGoal){
+    return submitted?.sid===current?.id&&submitted?.text===text&&submitted.fromGoal===fromGoal;
+  }
+  async function send(override={},fromGoal=false) {
     if(active())return;
+    const text=override.text || $('input').value.trim();if(!text)return;
     // 旧会话创建于另一个模型配置（例如更换了服务商），引擎不再接收新消息：改为新建会话并沿用已选岗位与材料。
     if(current?.model_changed){
       const carry={};for(const k of ['job_id','material_id','resume_version_id'])if(current[k])carry[k]=current[k];
-      const text=override.text || $('input').value.trim();if(!text)return;
       current=null;events=[];selectedArtifact=null;closeStream();$('messages').replaceChildren();
-      await accept(await api('/conversations',{title:text.slice(0,60)}),false);
+      await accept(await api('/conversations',{title:goalTitle(text)}),false);
+      window.OfferPilotWorkbench?.recordTask();
       if(Object.keys(carry).length)await accept(await api(`/conversations/${current.id}/context`,carry),false);
       var switched=true;
     }
-    await ensureConversation();const text=override.text || $('input').value.trim();if(!text)return;
+    await ensureConversation(text);
     guiMilestone=null;
     const payload={event_id:crypto.randomUUID(),text,...override};
-    if(!override.text && submitted?.text===text)payload.event_id=submitted.event_id;
-    submitted=payload;const ticket=epoch;const value=await api(`/conversations/${current.id}/messages`,payload);
+    if((fromGoal||!override.text)&&canRetry(text,fromGoal))payload.event_id=submitted.event_id;
+    submitted={sid:current.id,text,event_id:payload.event_id,fromGoal};
+    const ticket=epoch;const value=await api(`/conversations/${current.id}/messages`,payload);
     if(ticket!==epoch)return;followMessages=true;await accept(value);if(!override.text){$('input').value='';keepInput();resizeInput();}submitted=null;notice(switched?'模型设置已更换，已为你新建会话继续；原会话保留在历史中。':'');
+  }
+  async function startGoal(text){
+    const ticket=epoch;
+    await contextChanges;
+    if(ticket!==epoch)throw new Error('会话范围已切换，请重试。');
+    if(busy)throw new Error('当前操作仍在处理中。');
+    if(current?.messages?.length&&!canRetry(text,true)){
+      resetConversation({keepView:true});
+      window.OfferPilotWorkbench?.recordTask();
+    }
+    if(active())throw new Error('当前任务仍在处理中，请稍后继续或停止当前任务。');
+    return run(()=>send({text},true),{propagate:true});
   }
   async function load() {
     const ticket=epoch;try {const data=await api('/conversations');if(ticket!==epoch)return;sessions=data.items;availableMaterials=data.materials || [];const sid=storage.get(key('conversation'));
       window.dispatchEvent(new CustomEvent('offerpilot:agent-sessions'));
       notice('');
-      if(sessions.some(s=>s.id===sid))await open(sid);else {current=null;events=[];render();$('input').value=storage.get(key('draft.new')) || '';resizeInput();}
+      if(sessions.some(s=>s.id===sid))await open(sid,{restore:true});else {current=null;events=[];render();$('input').value=storage.get(key('draft.new')) || '';resizeInput();}
     } catch(error) {if(ticket===epoch){notice(error.message+'。可前往其他页面继续操作。');if(error.message.includes('已关闭'))tab('overview');}}
   }
   const noteReasons={unreachable:'网络不通或超时，稍后按退避周期检查',need_login:'需要登录或验证，已暂停',id_mismatch:'笔记 ID 不一致，已暂停',parse_error:'页面结构无法解析',empty_content:'未取得正文',rate_limited:'平台限流，稍后按退避周期检查',not_found:'页面返回不存在，已暂停',internal_error:'本地执行异常'};
@@ -450,16 +582,55 @@
   window.addEventListener('pagehide',()=>{closeStream();clearTimeout(noteTimer);});
   window.addEventListener('pageshow',event=>{if(event.persisted){schedule();refreshNotes();}});
   if($('tab-chat')&&$('tab-overview')){$('tab-chat').addEventListener('click',()=>tab('chat'));$('tab-overview').addEventListener('click',()=>tab('overview'));}
-  $('new').addEventListener('click',()=>{keepInput();epoch++;contextChanges=Promise.resolve();closeStream();busy=false;current=null;events=[];submitted=null;selectedArtifact=null;guiMilestone=null;followMessages=true;$('messages').replaceChildren();$('input').value=storage.get(key('draft.new')) || '';showResults(false);render();resizeInput();notice('');$('input').focus();});
+  function resetConversation({keepView=false}={}){
+    keepInput();storage.remove(key('conversation'));
+    epoch++;contextChanges=Promise.resolve();closeStream();busy=false;current=null;events=[];submitted=null;selectedArtifact=null;guiMilestone=null;followMessages=true;
+    resetMaterialForm();
+    $('messages').replaceChildren();$('input').value=storage.get(key('draft.new')) || '';
+    if(!keepView)showResults(false);
+    render();resizeInput();notice('');if(!keepView)$('input').focus();
+  }
+  async function restoreTask(sid){
+    if(current?.id===sid||(sid===null&&!current&&!busy))return;
+    resetConversation({keepView:true});
+    if(sid)await run(()=>open(sid,{restore:true}),{propagate:true});
+  }
+  async function deleteConversation(sid){
+    await api(`/conversations/${sid}/delete`,{confirmed:true});
+    sessions=sessions.filter(item=>item.id!==sid);
+    if(current?.id===sid){
+      resetConversation({keepView:true});
+      window.OfferPilotWorkbench?.recordTask(true);
+    }else renderSessions();
+    storage.remove(key(`draft.${sid}`));
+    window.dispatchEvent(new CustomEvent('offerpilot:agent-sessions'));
+  }
+  $('new').addEventListener('click',()=>{
+    const workbench=window.OfferPilotWorkbench;
+    resetConversation({keepView:Boolean(workbench?.enabled)});
+    if(workbench?.enabled)workbench.navigate('start');
+  });
   $('form').addEventListener('submit',event=>{event.preventDefault();run(()=>send());});
   function resizeInput() {const input=$('input');if(!CSS.supports('field-sizing','content')){input.style.height='auto';input.style.height=`${Math.min(input.scrollHeight,240)}px`;}controls();}
   $('input').addEventListener('input',()=>{keepInput();resizeInput();});
-  $('messages').addEventListener('scroll',()=>{const p=$('messages');followMessages=p.scrollHeight-p.scrollTop-p.clientHeight<40;$('jump').hidden=followMessages;},{passive:true});
-  $('jump').addEventListener('click',()=>{followMessages=true;$('messages').scrollTop=$('messages').scrollHeight;$('jump').hidden=true;});
+  $('thread-scroll').addEventListener('scroll',()=>{const p=$('thread-scroll');followMessages=p.scrollHeight-p.scrollTop-p.clientHeight<40;if(followMessages)$('jump').hidden=true;},{passive:true});
+  $('jump').addEventListener('click',()=>{followMessages=true;scrollToLatest();$('jump').hidden=true;});
   $('input').addEventListener('compositionstart',()=>{composing=true;});$('input').addEventListener('compositionend',()=>{composing=false;compositionEnded=performance.now();});
   $('input').addEventListener('keydown',event=>{if(event.key!=='Enter'||event.shiftKey)return;if(event.isComposing||composing||event.keyCode===229)return;if(compositionEnded&&performance.now()-compositionEnded<500){compositionEnded=0;return;}event.preventDefault();$('form').requestSubmit();});
   $('stop').addEventListener('click',()=>run(async()=>accept(await api(`/conversations/${current.id}/stop`,{}))));
-  $('toggle-material').addEventListener('click',()=>{$('material-form').hidden=!$('material-form').hidden;$('toggle-material').setAttribute('aria-expanded',String(!$('material-form').hidden));});
+  function showMaterialForm(open=true){
+    $('material-form').hidden=!open;$('toggle-material').setAttribute('aria-expanded',String(open));
+    if(open)$('material-target').textContent=current?`添加到当前任务「${taskTitle(current)}」`:'添加材料后会创建任务。';
+  }
+  function showChatMaterial(open){
+    window.OfferPilotWorkbench?.placeMaterial(true);
+    showMaterialForm(open);
+  }
+  function resetMaterialForm(){
+    showMaterialForm(false);$('material-form').reset();$('inline-material-review').open=false;
+    materialSubmission=null;materialSubmitting=false;
+  }
+  $('toggle-material').addEventListener('click',()=>showChatMaterial($('material-form').hidden||!$('material-form').closest('.wa-conversation')));
   $('show-results').addEventListener('click',()=>{if(current?.artifacts?.length || materialResult()?.preview)showResults();else notice(current?.material_run?.message || '提交项目材料后，这里显示整理预览；确认材料并选择岗位后可生成简历和招呼语。');});
   $('view-material').addEventListener('click',()=>{selectedArtifact='material';$('artifact').value='material';renderArtifact();showResults();});
   $('retry-material').addEventListener('click',()=>run(async()=>{
@@ -469,7 +640,7 @@
   }));
   $('close-results').addEventListener('click',()=>showResults(false));
   $('artifact').addEventListener('change',()=>{selectedArtifact=$('artifact').value;renderArtifact();});
-  $('use-material').addEventListener('click',()=>run(async()=>{const id=$('existing-material').value;if(!id)throw new Error('请选择已确认材料');await send({text:'选用这份已确认材料，为目标岗位准备申请草稿',material_id:id});$('material-form').hidden=true;$('toggle-material').setAttribute('aria-expanded','false');}));
+  $('use-material').addEventListener('click',()=>run(async()=>{const id=$('existing-material').value;if(!id)throw new Error('请选择已确认材料');await send({text:'选用这份已确认材料，为目标岗位准备申请草稿',material_id:id});showMaterialForm(false);}));
   $('save').addEventListener('click',()=>run(async()=>{const a=artifact();if(!a)return;const latest=[...current.artifacts].reverse().find(x=>x.kind==='resume');if(a.id!==latest.id)throw new Error('请切换到最新简历修订后保存');await send({text:`请保存当前简历修订 ${a.revision}`});}));
   $('copy').addEventListener('click',()=>run(async()=>{if(artifact()){await navigator.clipboard.writeText(artifact().text);notice('草稿已复制。');}}));
   $('delivery').addEventListener('click',()=>{
@@ -489,19 +660,20 @@
     if(!file&&!text&&(!materialId||kind!=='experience'))throw new Error('请粘贴原文、上传文件，或选择一份已确认的经历材料');
     const name=$('material-name').value.trim(),role=$('material-role').value.trim();
     if(kind==='experience'&&(!role||(!name&&!materialId)))throw new Error('请填写经历名称和目标岗位');
-    await ensureConversation();
+    await ensureConversation(kind==='profile'?'整理个人资料':name?`整理材料 ${name}`:'整理项目经历');
     const payload={kind,name,role,model_consent:true};
     if(file){if(file.size>5*1024*1024)throw new Error('文件不能超过 5 MB');payload.filename=file.name;payload.content_base64=await readFileAsBase64(file);}else if(text)payload.text=text;else payload.material_id=materialId;
     const signature=JSON.stringify([mode,current.id,payload]);
     if(materialSubmission?.signature!==signature)materialSubmission={signature,event_id:crypto.randomUUID()};
     payload.event_id=materialSubmission.event_id;
     const ticket=epoch;materialSubmitting=true;notice('');controls();
-    try {const value=await api(`/conversations/${current.id}/attachments`,payload);if(ticket!==epoch)return;await accept(value);materialSubmission=null;$('material-form').hidden=true;$('toggle-material').setAttribute('aria-expanded','false');}
-    finally {materialSubmitting=false;controls();}
+    try {const value=await api(`/conversations/${current.id}/attachments`,payload);if(ticket!==epoch)return;await accept(value);materialSubmission=null;showMaterialForm(false);$('material-form').reset();}
+    finally {if(ticket===epoch){materialSubmitting=false;controls();}}
   });});
-  document.querySelectorAll('[data-mode]').forEach(b=>b.addEventListener('click',()=>{queueMicrotask(()=>{if(mode===state.mode)return;keepInput();epoch++;contextChanges=Promise.resolve();closeStream();mode=state.mode;availableMaterials=[];workspaceOverview=null;guiMilestone=null;current=null;events=[];busy=false;submitted=null;selectedArtifact=null;followMessages=true;$('messages').replaceChildren();showResults(false);$('material-form').hidden=true;$('input').value='';render();load();noteEpoch++;noteSnapshot='';$('note-messages').replaceChildren();$('note-status').textContent='';refreshNotes();});}));
-  tab('chat');render();load().then(resizeInput);refreshNotes();
+  document.querySelectorAll('[data-mode]').forEach(b=>b.addEventListener('click',()=>{queueMicrotask(()=>{if(mode===state.mode)return;keepInput();epoch++;contextChanges=Promise.resolve();closeStream();mode=state.mode;availableMaterials=[];workspaceOverview=null;guiMilestone=null;current=null;events=[];busy=false;submitted=null;selectedArtifact=null;followMessages=true;resetMaterialForm();$('messages').replaceChildren();showResults(false);$('input').value='';render();load();noteEpoch++;noteSnapshot='';$('note-messages').replaceChildren();$('note-status').textContent='';refreshNotes();});}));
+  tab('chat');render();const ready=load().then(resizeInput);refreshNotes();
   window.OfferPilotAgent={
+    ready,restoreTask,taskTitle,loadHistoryLabels,refreshTaskProgress,deleteConversation,
     snapshot:()=>current,
     sessions:()=>sessions.slice(),
     hasSemanticFailure:()=>Boolean(semanticFailureMessage()),
@@ -509,10 +681,11 @@
     setToolLabels:values=>{Object.assign(toolLabels,values);eventsSnapshot='';renderEvents();},
     setOverview:value=>{workspaceOverview=value;if(!current?.messages?.length)renderMessages(false);},
     notifyGuiMilestone:payload=>{guiMilestone=payload;renderGuiSync();},
+    startGoal,
     send:async overrides=>{await contextChanges;if(busy||active())throw new Error('当前任务仍在处理中，请稍后继续或停止当前任务。');return run(()=>send(overrides));},
     open:sid=>run(()=>open(sid)),
-    selectContext:values=>{const expectedMode=mode,ticket=epoch;contextChanges=contextChanges.catch(()=>{}).then(async()=>{if(mode!==expectedMode||ticket!==epoch)throw new Error('会话范围已切换');if(busy||active())throw new Error('当前任务正在执行，请先停止后再切换选择。');busy=true;controls();try{await ensureConversation();await accept(await api(`/conversations/${current.id}/context`,values),false);}finally{busy=false;controls();}});return contextChanges;},
+    selectContext:values=>{const expectedMode=mode,ticket=epoch;contextChanges=contextChanges.catch(()=>{}).then(async()=>{if(mode!==expectedMode||ticket!==epoch)throw new Error('会话范围已切换');if(busy||active())throw new Error('当前任务正在执行，请先停止后再切换选择。');busy=true;controls();try{await ensureConversation();await accept(await api(`/conversations/${current.id}/context`,values),false);}finally{if(ticket===epoch){busy=false;controls();}}});return contextChanges;},
     showArtifact:id=>{selectedArtifact=id;$('artifact').value=id;renderArtifact();showResults();},
-    material:()=>{ $('material-form').hidden=false;$('toggle-material').setAttribute('aria-expanded','true'); },
+    material:showMaterialForm,
   };
 })();

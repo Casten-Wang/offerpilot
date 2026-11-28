@@ -84,6 +84,7 @@ class StartComprehensiveInterview(StrictModel):
     """发起综合模拟面试的请求契约。"""
 
     session_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,100}$")
+    workbench_task_id: str | None = Field(default=None, pattern=r"^wb_[A-Za-z0-9_-]{1,97}$")
     role_family: RoleFamily = "engineering"
     round: InterviewRound = "comprehensive"
     duration_minutes: DurationMinutes = 30

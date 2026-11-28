@@ -9,8 +9,8 @@ Contracts locked here:
 
 - ``cached_conversations`` serves the stored rows and never reads a platform;
 - ``conversations_summary`` counts unread messages from local storage only;
-- one worker per platform runs in parallel across platforms while the same
-  platform is never queued twice;
+- one worker per platform shares the browser serially while the same platform
+  is never queued twice;
 - a platform synced moments ago is skipped instead of read again, and a
   platform whose last sync failed is retried;
 - a failed platform keeps its error and fresh timestamp in the summary;
@@ -205,21 +205,31 @@ class SyncQueueTests(_StoreCase):
             self._wait_idle()
         self.assertEqual(sorted(started), ["boss", "liepin", "zhilian"])
 
-    def test_platforms_are_read_in_parallel(self):
-        barrier = threading.Barrier(3, timeout=4)
-        failures = []
+    def test_platforms_share_one_serial_browser_reader(self):
+        guard = threading.Lock()
+        active = 0
+        overlaps = []
+        started = []
 
         def read(platform):
+            nonlocal active
+            with guard:
+                if active:
+                    overlaps.append(platform)
+                active += 1
+                started.append(platform)
             try:
-                barrier.wait()
-            except threading.BrokenBarrierError:
-                failures.append(platform)
-            return {}
+                time.sleep(0.05)
+            finally:
+                with guard:
+                    active -= 1
+            return {"ok": True, "available": True, "source": "api", "conversations": [], "count": 0}
 
-        with patch.object(runtime, "_run_conversations_sync", side_effect=read):
+        with patch.object(runtime, "list_conversations", side_effect=read):
             runtime.start_conversations_sync("all")
             self._wait_idle(timeout=8)
-        self.assertEqual(failures, [], "each platform waits for the other two, not for a serial queue")
+        self.assertEqual(set(started), set(runtime.SYNC_PLATFORMS))
+        self.assertEqual(overlaps, [])
 
     def test_a_platform_synced_moments_ago_is_skipped(self):
         with runtime._hr_store_lock:

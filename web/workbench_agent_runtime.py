@@ -40,6 +40,8 @@ def workspace(mode):
     runtime = backend.get_offerpilot_state(mode)
     task = runtime.get("task")
     tasks = [{k: task.get(k) for k in ("id", "mode", "status", "started_at", "finished_at")} ] if isinstance(task, dict) else []
+    sent_job_ids = sorted({str(item["job_id"]) for batch in store.deliveries() for item in batch.get("items") or []
+                           if isinstance(item, dict) and item.get("status") == "sent" and item.get("job_id")})
     return {"private_profile": profile, "profile": professional, "jobs": selected, "job_count": len(jobs),
             "coverage": {"loaded_jobs": len(selected), "total_jobs": len(jobs), "complete": len(jobs) <= 200},
             "mails": [{"id": r.get("id"), "classification": r.get("classification"),
@@ -47,7 +49,7 @@ def workspace(mode):
                        "body": str(r.get("mail", {}).get("body", ""))[:4000]} for r in store.mails()[:30]],
             "interviews": [{k: r.get(k) for k in ("id", "company", "role", "weakness_tags", "summary")}
                            for r in store.debriefs()[:30]],
-            "tasks": tasks, "approval_queue_count": len(store.queue()),
+            "tasks": tasks, "approval_queue_count": len(store.queue()), "sent_job_ids": sent_job_ids,
             "interview_session": {k: (store.interview_session() or {}).get(k) for k in ("id", "user_status")}}
 
 
@@ -69,7 +71,7 @@ def dispatch(method, path, query, payload=None):
             return upstream(mode, method, "/v1/workbench" + suffix), 200
         if method == "POST" and not set(payload) - {"title"}:
             return upstream(mode, method, "/v1/workbench" + suffix, payload), 201
-    match = re.fullmatch(rf"/conversations/({ID})(?:/(messages|events|approvals|stop|attachments|retry-material|context))?", suffix)
+    match = re.fullmatch(rf"/conversations/({ID})(?:/(messages|events|approvals|stop|delete|attachments|retry-material|context))?", suffix)
     if not match:
         raise backend.ApiError("未找到工作台操作", 404)
     sid, operation = match.groups()
@@ -82,6 +84,17 @@ def dispatch(method, path, query, payload=None):
             raise backend.ApiError("事件游标无效")
         return upstream(mode, method, target + "/events?after=" + after), 200
     if method == "POST" and not query:
+        if operation == "delete":
+            if set(payload) != {"confirmed"} or payload["confirmed"] is not True:
+                raise backend.ApiError("请确认删除这条任务会话")
+            try:
+                return upstream(mode, method, target + "/delete", payload), 200
+            except backend.ApiError as error:
+                if error.status == 409:
+                    raise backend.ApiError("这条任务正在处理，请先停止或等它结束再删除", 409) from None
+                if error.status == 404:
+                    raise backend.ApiError("这条任务已不存在，请刷新任务记录", 404) from None
+                raise
         if operation == "stop" and not payload:
             return upstream(mode, method, target + "/stop", {}), 200
         if operation == "retry-material" and mode == "user" and set(payload) == {"event_id", "run_id"}:

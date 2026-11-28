@@ -5261,10 +5261,29 @@ const DELIVERY_STATUS_META = {
   unknown: ['待核实', 'warn', '?']
 };
 
+const DELIVERY_ERROR_MESSAGES = {
+  open_page_failed: '无法打开岗位详情页。',
+  job_page_loading: 'BOSS 岗位页未加载完成，未发送。',
+  job_page_wrong_target: 'BOSS 打开的页面与本次复核的岗位不一致，未发送。',
+  job_page_unavailable: '岗位已关闭或下架。',
+  no_chat_button: '岗位页未找到沟通按钮，未发送。',
+  chat_button_unavailable: '岗位页的沟通按钮不可用，未发送。',
+  boss_page_read_failed: '岗位页读取失败，未确认页面状态。',
+  no_chat_input: '未进入该岗位的沟通会话。',
+  login_required: 'BOSS 需要重新登录，发送已停止。',
+  captcha: 'BOSS 要求安全验证，发送已停止。',
+  rate_limit: '平台提示操作频繁，发送已停止。',
+  blocked: '平台提示访问受限，发送已停止。',
+  send_error: '发送失败，未记录具体原因。'
+};
+
 function deliveryStatusBadge(delivery) {
   if (!delivery || !delivery.status) return el('span', { className: 'muted', text: '—' });
   const meta = DELIVERY_STATUS_META[String(delivery.status)] || [String(delivery.status), 'neutral', '·'];
-  return badge(meta[0], meta[1], meta[2]);
+  const status = badge(meta[0], meta[1], meta[2]);
+  const detail = DELIVERY_ERROR_MESSAGES[delivery.error_code];
+  if (detail) status.title = detail;
+  return status;
 }
 
 function selectedApprovedRows() {
@@ -5390,7 +5409,8 @@ function deliveryProgressText(snapshot) {
         return `发送中：已成功 ${batch.sent || 0} 条，剩余在队列中；关闭弹窗后可在结果区查看。`;
       }
       const unknownText = batch.unknown ? `，${batch.unknown} 条读不到状态需到平台核实` : '';
-      return `已提交：${batch.sent || 0} 成功，${batch.failed || 0} 失败，${batch.deferred || 0} 延后${unknownText}。关闭弹窗后可在结果区查看。`;
+      const detail = batch.items?.length === 1 ? DELIVERY_ERROR_MESSAGES[batch.items[0].error_code] : '';
+      return `已提交：${batch.sent || 0} 成功，${batch.failed || 0} 失败，${batch.deferred || 0} 延后${unknownText}。${detail || '关闭弹窗后可在结果区查看。'}`;
     }
     return '已提交发送，正在后台执行；关闭弹窗后可在结果区查看。';
   }
@@ -5559,7 +5579,9 @@ function renderDeliveryResults(snapshot) {
     row.append(el('span', { text: `${item.company || '—'}｜${item.title || '—'}` }));
     const meta = DELIVERY_STATUS_META[String(item.status)] || [String(item.status || '—'), 'neutral', '·'];
     row.append(badge(meta[0], meta[1], meta[2]));
-    if (item.error_code) row.append(el('span', { className: 'muted', text: String(item.error_code) }));
+    if (item.error_code) row.append(el('span', {
+      className: 'muted', text: DELIVERY_ERROR_MESSAGES[item.error_code] || String(item.error_code)
+    }));
     list.append(row);
   });
   card.append(list);

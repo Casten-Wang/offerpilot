@@ -1991,6 +1991,7 @@ DELIVERY_BLOCKED_REASONS = frozenset(
         "captcha",
         "rate_limit",
         "blocked",
+        "login_required",
         "consecutive_errors",
         "persistent_risk_lock",
         "daily_platform_page_limit",
@@ -2270,7 +2271,7 @@ def _sync_deliveries(store: Store, boss_state: dict[str, Any]) -> list[dict[str,
                 item["error_code"] = None
             elif vendor_status == "error":
                 item["status"] = "failed"
-                item["error_code"] = "send_error"
+                item["error_code"] = greeting.get("last_error_code") or "send_error"
             elif stop_reason in DELIVERY_BLOCKED_REASONS:
                 item["status"] = "blocked"
                 item["error_code"] = stop_reason

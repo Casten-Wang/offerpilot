@@ -36,6 +36,22 @@ class CareerRecords:
             raise NotFoundError("Career artifact not found")
         return json.loads(row[0])
 
+    def existing(self, kind, keys):
+        if not keys:
+            return set()
+        with closing(sqlite3.connect(self.path)) as db:
+            return {key for key in keys if db.execute(
+                "SELECT 1 FROM career_records WHERE owner=? AND kind=? AND id=?",
+                (self.owner, kind, key),
+            ).fetchone()}
+
+    def delete(self, kind, key, *, related_kinds=()):
+        sql = "DELETE FROM career_records WHERE owner=? AND kind=? AND id=?"
+        with closing(sqlite3.connect(self.path)) as db, db:
+            if not db.execute(sql, (self.owner, kind, key)).rowcount:
+                raise NotFoundError("Career artifact not found")
+            db.executemany(sql, [(self.owner, related, key) for related in related_kinds])
+
     def list(self, kind, *, limit=100, offset=0):
         if type(limit) is not int or type(offset) is not int or not 1 <= limit <= 100 or offset < 0:
             raise ValueError("Invalid artifact page")

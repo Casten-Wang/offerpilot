@@ -5,7 +5,7 @@ from offerpilot.employment import internship_rejection
 from contextlib import nullcontext
 import json
 from threading import Event
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn
 
@@ -25,6 +25,7 @@ from offerpilot.db import (
     add_history, add_risk_event, set_platform_safety_lock,
 )
 from offerpilot.collection.capabilities import platform_supports
+from offerpilot.collection.platforms.boss import JS_DETECT_COLLECTION_RISK
 from offerpilot.throttle import RequestThrottle, ProgressiveBackoff, should_take_day_off
 from offerpilot.platform_safety import PlatformAccessGuard, PlatformSafetyStop
 
@@ -53,6 +54,22 @@ JOB_CLOSED_MARKERS = (
 
 CHAT_BUTTON_SCRIPT_FOR_TESTS = """
 (() => {
+    const expected = __EXPECTED_BOSS_JOB__;
+    if (!document.body || document.readyState === 'loading' || location.href === 'about:blank') {
+        return JSON.stringify({success: false, error: 'job_page_loading'});
+    }
+    const risk = JSON.parse(__BOSS_RISK_CHECK__).risk;
+    if (risk) return JSON.stringify({success: false, error: risk});
+    const text = document.body.innerText || '';
+    const title = document.title || '';
+    const closedMarkers = __CLOSED_MARKERS__;
+    if (closedMarkers.some(marker => text.includes(marker) || title.includes(marker))) {
+        return JSON.stringify({success: false, error: 'job_page_unavailable'});
+    }
+    if (location.hostname.replace(/^www[.]/, '') !== expected.host ||
+        location.pathname.replace(/[/]$/, '') !== expected.path) {
+        return JSON.stringify({success: false, error: 'job_page_wrong_target'});
+    }
     const selectors = [
         'a[redirect-url*="/web/geek/chat"]',
         'a[data-url*="/friend/add"]',
@@ -108,6 +125,9 @@ CHAT_BUTTON_SCRIPT_FOR_TESTS = """
     const matches = candidates
         .filter((item) => {
             const el = item.el;
+            if (!isVisible(el) || el.matches(':disabled') || el.closest('[inert], [aria-disabled="true"]')) {
+                return false;
+            }
             const text = (el.innerText || el.textContent || '').trim();
             const ka = el.getAttribute('ka') || '';
             const redirectUrl = el.getAttribute('redirect-url') || '';
@@ -125,7 +145,7 @@ CHAT_BUTTON_SCRIPT_FOR_TESTS = """
     const btn = matches[0] && matches[0].el;
     if (!btn) return JSON.stringify({
         success: false,
-        error: 'no_chat_button',
+        error: candidates.length ? 'chat_button_unavailable' : 'no_chat_button',
         candidates: candidates.map((item) => {
             const el = item.el;
             const text = (el.innerText || el.textContent || '').trim();
@@ -141,7 +161,8 @@ CHAT_BUTTON_SCRIPT_FOR_TESTS = """
         })
     });
     btn.scrollIntoView({block: 'center', inline: 'center'});
-    const rect = btn.getBoundingClientRect();
+    const {rect, topmost} = elementState(btn);
+    if (!topmost) return JSON.stringify({success: false, error: 'chat_button_unavailable'});
     btn.click();
     return JSON.stringify({
         success: true,
@@ -157,7 +178,25 @@ CHAT_BUTTON_SCRIPT_FOR_TESTS = """
         visible: isVisible(btn)
     });
 })()
-"""
+""".replace("__BOSS_RISK_CHECK__", JS_DETECT_COLLECTION_RISK).replace(
+    "__CLOSED_MARKERS__", json.dumps(JOB_CLOSED_MARKERS, ensure_ascii=False)
+)
+
+BOSS_CONTACT_TERMINAL_ERRORS = frozenset({
+    "job_page_unavailable", "job_page_wrong_target", "captcha", "rate_limit", "blocked", "login_required",
+})
+BOSS_CONTACT_FAILURE_MESSAGES = {
+    "job_page_loading": "BOSS 岗位页未加载完成，未点击沟通",
+    "job_page_wrong_target": "BOSS 打开的页面与已复核的岗位不一致，未点击沟通",
+    "job_page_unavailable": "BOSS 岗位已关闭或下架",
+    "no_chat_button": "BOSS 岗位页未找到沟通按钮，未发送",
+    "chat_button_unavailable": "BOSS 沟通按钮不可用，未发送",
+    "boss_page_read_failed": "BOSS 岗位页读取失败，未确认页面状态",
+    "login_required": "BOSS 需要登录，已停止本轮发送",
+    "captcha": "BOSS 要求安全验证，已停止发送",
+    "rate_limit": "BOSS 提示访问频繁，已停止发送",
+    "blocked": "BOSS 提示访问受限，已停止发送",
+}
 
 
 def _parse_js_result(result) -> dict:
@@ -452,16 +491,18 @@ def _wait_for_chat_page(
 
 
 def _click_chat_button(
-    target_id: str, stop_event, attempts: int = 30,
+    target_id: str, stop_event, attempts: int = 30, *, job_url: str,
 ) -> dict:
-    click_chat_js = CHAT_BUTTON_SCRIPT_FOR_TESTS
+    target = urlsplit(job_url)
+    expected = {"host": (target.hostname or "").removeprefix("www."), "path": target.path.rstrip("/")}
+    click_chat_js = CHAT_BUTTON_SCRIPT_FOR_TESTS.replace("__EXPECTED_BOSS_JOB__", json.dumps(expected))
 
     last_result: dict = {"success": False, "error": "no_chat_button"}
     for attempt in range(max(1, attempts)):
         if _stop_requested(stop_event):
             return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
         last_result = _parse_js_result(evaluate(target_id, click_chat_js))
-        if last_result.get("success"):
+        if last_result.get("success") or last_result.get("error") in BOSS_CONTACT_TERMINAL_ERRORS:
             return last_result
         if attempt < attempts - 1 and _sleep_or_stop(1, stop_event):
             return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
@@ -725,35 +766,6 @@ JS_SEND_GREETING = """
 """
 
 
-def _detect_job_closed_on_page(target_id: str) -> dict | None:
-    """Attempt to confirm whether the opened job page reports the job as closed/down.
-
-    Used as a fallback when a step on the job-detail page fails (e.g. no chat button),
-    so we can surface the real business conclusion ("job is closed") instead of only the
-    technical step that failed. Returns a send-result dict when a closed marker is found.
-    """
-    markers = list(JOB_CLOSED_MARKERS)
-    probe = _parse_js_result(evaluate(target_id, f"""
-    (() => {{
-        const text = document.body ? document.body.innerText : '';
-        const title = document.title || '';
-        const markers = {json.dumps(markers, ensure_ascii=False)};
-        const hit = title.includes('访问的页面不存在') || markers.some((m) => text.includes(m));
-        if (!hit) return JSON.stringify({{closed: false}});
-        const snippet = markers.find((m) => text.includes(m)) || '职位已关闭';
-        return JSON.stringify({{closed: true, snippet}});
-    }})()
-    """))
-    if probe.get("closed"):
-        return {
-            "success": False,
-            "error": "job_page_unavailable",
-            "history_detail": "岗位已关闭或下架",
-            "skip_backoff": True,
-        }
-    return None
-
-
 def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tuple[dict, str | None]:
     if str(job.get("source_platform") or "boss") == "zhilian":
         # 智联没有「先沟通」流程：立即投递即把简历与平台预置招呼语一起发出。
@@ -804,38 +816,21 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
             close_tab(target_id)
             return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None
 
-    page_check_js = f"""
-    (() => {{
-        const text = document.body ? document.body.innerText : '';
-        const title = document.title || '';
-        const closedMarkers = {json.dumps(list(JOB_CLOSED_MARKERS), ensure_ascii=False)};
-        if (
-            title.includes('访问的页面不存在') ||
-            closedMarkers.some((marker) => text.includes(marker))
-        ) {{
-            return JSON.stringify({{
-                success: false,
-                error: 'job_page_unavailable',
-                history_detail: '岗位已关闭或下架',
-                skip_backoff: true
-            }});
-        }}
-        return JSON.stringify({{success: true}});
-    }})()
-    """
-    page_check = _parse_js_result(evaluate(target_id, page_check_js))
-    if not page_check.get("success"):
-        close_tab(target_id)
-        return page_check, None
-
     chat_button_attempts = int(throttle_config.get("_chat_button_attempts", 30))
-    result1a = _click_chat_button(target_id, stop_event, chat_button_attempts)
+    result1a = _click_chat_button(target_id, stop_event, chat_button_attempts, job_url=job["url"])
     if not result1a.get("success"):
-        closed_result = _detect_job_closed_on_page(target_id)
         close_tab(target_id)
-        if closed_result:
-            return closed_result, None
-        return {"success": False, "error": "no_chat_button", "history_detail": "无法找到沟通按钮", "skip_backoff": True}, None
+        error = result1a.get("error")
+        if error == "stopped":
+            return result1a, None
+        if error not in BOSS_CONTACT_FAILURE_MESSAGES:
+            error = "boss_page_read_failed"
+        return {
+            "success": False,
+            "error": error,
+            "history_detail": BOSS_CONTACT_FAILURE_MESSAGES[error],
+            "skip_backoff": error not in {"captcha", "rate_limit", "blocked"},
+        }, None
 
     if _sleep_or_stop(4, stop_event):
         close_tab(target_id)
@@ -1254,6 +1249,9 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                     update_job_status(db, job["id"], "error")
                     update_job_last_error(db, job["id"], history_detail, error)
                     add_history(db, job["id"], "error", history_detail)
+                    if error == "login_required":
+                        send_report["stop_reason"] = error
+                        break
                     if result_data.get("skip_backoff"):
                         progress.update(task, advance=1)
                         continue

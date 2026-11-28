@@ -13,7 +13,8 @@ from interview_agent.career import CareerService
 from interview_agent.model_adapter import ModelError
 from interview_agent.repository import Repository
 from interview_agent.workbench import WorkbenchWorkflow, redact
-from interview_agent.workbench_contracts import UserEvent, Approval, Attachment
+from interview_agent.workbench_contracts import UserEvent, Approval, Attachment, WorkspaceContext
+from interview_hub.career_store import CareerRecords
 from interview_hub.store import Store, ConflictError, NotFoundError
 
 
@@ -120,6 +121,60 @@ class WorkbenchTests(unittest.IsolatedAsyncioTestCase):
 
     async def prepare(self):
         return await self.send("准备申请", job_id="job1", material_id="mat_confirmed")
+
+    async def test_delete_conversation_removes_only_its_checkpoints_and_link(self):
+        first = await self.prepare()
+        second = await self.send("修改申请草稿")
+        other = self.workflow.create("另一个任务")["id"]
+        await self.workflow.turn(other, UserEvent(event_id="other", text="推荐岗位"), self.source)
+        await self.workflow.tasks[other]
+        surviving = self.workflow.get(other)
+        self.workflow.records.put("ci_task_session", self.sid, {"session_id": "ci_original"})
+        self.workflow.records.put("ci_debrief", "ci_original", {"session_id": "ci_original"})
+        foreign = CareerRecords(self.repo.store.db_path, "bob")
+        foreign.put("wb_conversation", self.sid, {"title": "Other owner's task"})
+
+        for run in (first, second, surviving):
+            self.assertTrue((await self.workflow.graph.aget_state(self.workflow.config(run))).values)
+        await self.workflow.delete(self.sid)
+
+        self.assertEqual([item["id"] for item in self.workflow.listing()], [other])
+        with self.assertRaises(NotFoundError):
+            self.workflow.get(self.sid)
+        with self.assertRaises(NotFoundError):
+            self.workflow.records.get("ci_task_session", self.sid)
+        for run in (first, second):
+            self.assertFalse((await self.workflow.graph.aget_state(self.workflow.config(run))).values)
+        self.assertTrue((await self.workflow.graph.aget_state(self.workflow.config(surviving))).values)
+        self.assertEqual(self.workflow.get(other), surviving)
+        self.assertEqual(self.workflow.records.get("ci_debrief", "ci_original")["session_id"], "ci_original")
+        self.assertEqual(foreign.get("wb_conversation", self.sid)["title"], "Other owner's task")
+
+    async def test_delete_conversation_requires_the_running_request_to_settle(self):
+        self.agent.block = True
+        await self.workflow.turn(self.sid, UserEvent(event_id="active", text="推荐岗位"), self.source)
+        await asyncio.wait_for(self.agent.entered.wait(), timeout=5)
+        with self.assertRaises(ConflictError):
+            await self.workflow.delete(self.sid)
+        await self.workflow.stop(self.sid)
+        await self.workflow.delete(self.sid)
+        self.assertEqual(self.workflow.listing(), [])
+
+    async def test_deleted_resume_is_removed_from_a_tasks_selected_and_saved_versions(self):
+        rows = [{"resume_version_id": "resume_first", "artifact_id": "first"},
+                {"resume_version_id": "resume_second", "artifact_id": "second"}]
+        for row in rows:
+            self.career.records.put("resume", row["resume_version_id"], row)
+        data = self.workflow.get(self.sid)
+        data.update(resume_version_id="resume_first", saved_versions=rows)
+        self.workflow.put(data)
+        self.career.records.delete("resume", "resume_first")
+
+        updated = self.workflow.get(self.sid)
+        self.assertIsNone(updated["resume_version_id"])
+        self.assertEqual(updated["saved_versions"], [rows[1]])
+        with self.assertRaises(NotFoundError):
+            await self.workflow.context(self.sid, WorkspaceContext(resume_version_id="resume_first"), self.source)
 
     async def test_recommend_select_revise_save_and_duplicate_approval(self):
         selected = await self.send("推荐岗位")
@@ -605,19 +660,86 @@ class WorkbenchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("GitHub 项目核验", result["messages"][-1]["text"])
         self.assertTrue(any(item.get("capability") == "github" for item in result["guidance"]))
 
-        # 4) 选定岗位与材料并生成草稿后，引导保存版本；保存后引导复核投递与模拟面试
+        # 4) 生成草稿后优先打开当前稿复核；简历保存后提供基于该版本的面试入口。
         await self.prepare()
         draft_view = self.workflow.view(self.workflow.get(self.sid))
         self.assertTrue(draft_view["progress"]["has_resume_artifact"])
-        self.assertEqual(draft_view["guidance"][0]["id"], "guide_save_resume")
+        self.assertEqual(draft_view["guidance"][0]["id"], "guide_review_greeting")
+        self.assertTrue(any(item["id"] == "guide_save_resume" for item in draft_view["guidance"]))
         pending = await self.send("保存简历")
         self.assertEqual(pending["guidance"], [])
-        saved = await self.workflow.approve(self.sid, Approval(approval_id=pending["pending"]["id"], approved=True), self.source)
+        await self.workflow.approve(self.sid, Approval(approval_id=pending["pending"]["id"], approved=True), self.source)
         await self.workflow.tasks[self.sid]
         final_view = self.workflow.view(self.workflow.get(self.sid))
         self.assertEqual(final_view["progress"]["saved_version_count"], 1)
-        self.assertEqual(final_view["guidance"][0]["capability"], "queue")
+        self.assertEqual(final_view["guidance"][0]["artifact_id"], final_view["artifacts"][-1]["id"])
         self.assertTrue(any(item["id"] == "guide_version_interview" for item in final_view["guidance"]))
+
+    async def test_guidance_tracks_current_job_and_material_instead_of_old_drafts(self):
+        self.source["jobs"].append({**self.source["jobs"][0], "id": "job2", "title": "算法工程师"})
+        self.source["job_count"] = 2
+
+        def main(view, expected):
+            actions = view["guidance"]
+            self.assertEqual(actions[0]["id"], expected)
+            self.assertLessEqual(len(actions), 3)
+            self.assertEqual([a["id"] for a in actions if a.get("primary")], [expected])
+            return actions[0]
+
+        main(await self.send("查看求职进度"), "guide_recommend_jobs")
+        main(await self.send("推荐岗位"), "guide_compare_jobs")
+        selected = await self.workflow.context(self.sid, WorkspaceContext(job_id="job1"), self.source)
+        self.assertIn("后端开发", main(selected, "guide_pick_material")["label"])
+        ready = await self.workflow.context(self.sid, WorkspaceContext(material_id="mat_confirmed"), self.source)
+        main(ready, "guide_draft_app")
+        candidate = await self.send("为当前岗位生成申请草稿")
+        self.assertEqual(main(candidate, "guide_review_greeting")["artifact_id"], candidate["artifacts"][-1]["id"])
+        pending = await self.send("保存简历")
+        await self.workflow.approve(self.sid, Approval(approval_id=pending["pending"]["id"], approved=True), self.source)
+        await self.workflow.tasks[self.sid]
+        updated = await self.workflow.context(self.sid, WorkspaceContext(job_id="job2"), self.source)
+        self.assertIn("算法工程师", main(updated, "guide_draft_app")["label"])
+        self.assertEqual(len(updated["artifacts"]), 2)
+        self.assertEqual(len(updated["saved_versions"]), 1)
+        self.assertFalse(updated["progress"]["has_resume_artifact"])
+        self.assertFalse(updated["progress"]["has_greeting_artifact"])
+        self.assertEqual(updated["progress"]["saved_version_count"], 0)
+        self.assertTrue(all("artifact_id" not in a for a in updated["guidance"]))
+
+    async def test_guidance_for_notes_and_interviews_follows_the_task_outcome(self):
+        data = self.workflow.get(self.sid)
+        data["source"] = self.source
+        data["messages"] = [{"role": "user", "text": "只整理这一条面经"}]
+        self.assertEqual(self.workflow.view(data)["guidance"][0]["id"], "guide_notes")
+        data["business_results"] = [{"tool": "collect_note", "result": {"ok": True}}]
+        self.assertEqual(self.workflow.view(data)["guidance"][0]["id"], "guide_note_digest")
+        data["messages"] = [{"role": "user", "text": "练一轮模拟面试"}]
+        self.assertEqual(self.workflow.view(data)["guidance"][0]["id"], "guide_interview")
+        data["business_results"] = [{"tool": "finish_mock_interview", "result": {"ok": True}}]
+        self.assertEqual(self.workflow.view(data)["guidance"][0]["id"], "guide_interview_review")
+
+    async def test_comprehensive_guidance_uses_recap_for_the_bound_session(self):
+        data = self.workflow.get(self.sid)
+        data["source"] = self.source
+        data["messages"] = [{"role": "user", "text": "练一轮模拟面试"}]
+        records = self.workflow.records
+        records.put("ci_debrief", "ci_older", {"session_id": "ci_older"})
+        records.put("ci_task_session", self.sid, {"session_id": "ci_current"})
+
+        actions = self.workflow.view(data)["guidance"]
+        self.assertEqual(actions[0]["label"], "继续本轮模拟面试")
+        self.assertEqual(actions[0]["interview_id"], "ci_current")
+        self.assertFalse(actions[0]["show_recap"])
+
+        records.put("ci_debrief", "ci_current", {"session_id": "ci_current"})
+        actions = self.workflow.view(data)["guidance"]
+        self.assertEqual(actions[0]["label"], "查看本轮面试复盘")
+        self.assertEqual(actions[0]["interview_id"], "ci_current")
+        self.assertTrue(actions[0]["show_recap"])
+        self.assertEqual(sum(action.get("primary", False) for action in actions), 1)
+        self.assertLessEqual(len(actions), 3)
+        other = self.workflow.view({**data, "id": "wb_other"})
+        self.assertEqual(other["guidance"][0]["id"], "guide_interview")
 
 
 if __name__ == "__main__":

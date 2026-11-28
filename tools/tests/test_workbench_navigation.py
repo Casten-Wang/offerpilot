@@ -50,6 +50,98 @@ openCapability('interview', OPTIONS).then(() => {
             "contexts": [], "comprehensive": ["ci_owned"], "project": [],
         })
 
+    def test_comprehensive_preparation_opens_without_a_previous_session(self):
+        result = self.open_interview({"interview_kind": "comprehensive"})
+        self.assertEqual(result, {
+            "contexts": [], "comprehensive": [None], "project": [],
+        })
+
+    def test_starting_another_session_restores_the_tasks_latest_session(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index("  function followTaskInterview(")
+        functions = source[start:source.index("  function jobChoiceFor(", start)]
+        harness = """
+const assert = require('node:assert/strict');
+const previous = {workbench:'interview', mode:'user', taskId:'wb_task', comprehensiveSessionId:'ci_first', showRecap:true};
+const history = {state:previous};
+const location = {hash:'#workbench/interview'};
+const state = {mode:'user'};
+const current = 'interview';
+const mainSections = ['interview'];
+let routeEpoch = 0;
+let ready = false;
+const opened = [];
+const openContext = () => ({id:'wb_task', progress:{comprehensive_session_id:'ci_second', comprehensive_recap_ready:ready}});
+const recordRoute = (name, options, replace) => {
+  assert.equal(name,'interview');
+  assert.equal(replace,true);
+  history.state = options;
+};
+const navigate = () => {};
+const window = {
+  OfferPilotAgent:{restoreTask: async id => assert.equal(id,'wb_task')},
+  OfferPilotComprehensive:{openSession:async (id, options) => opened.push([id, options.showRecap])}
+};
+""" + functions + """
+(async () => {
+  followTaskInterview('wb_other');
+  await restoreRoute();
+  assert.deepEqual(opened.pop(), ['ci_first', true]);
+  followTaskInterview('wb_task');
+  await restoreRoute();
+  assert.deepEqual(opened.pop(), ['ci_second', false]);
+  ready = true;
+  await restoreRoute();
+  assert.deepEqual(opened.pop(), ['ci_second', true]);
+})().catch(error => {console.error(error); process.exitCode = 1;});
+"""
+        result = subprocess.run(
+            [shutil.which("node"), "-e", harness], capture_output=True,
+            text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_history_hides_previous_interview_before_restoring_another_task(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index("  async function restoreRoute(")
+        function = source[start:source.index("  function jobChoiceFor(", start)]
+        harness = """
+const assert = require('node:assert/strict');
+const history = {state:{workbench:'interview', mode:'user', taskId:'wb_target', comprehensiveSessionId:'ci_target', showRecap:true}};
+const location = {hash:'#workbench/interview'};
+const state = {mode:'user'};
+const current = 'interview';
+const mainSections = ['interview'];
+let routeEpoch = 0;
+const previousPanel = {hidden:false};
+const document = {getElementById:id => {
+  assert.equal(id,'view-interview');
+  return previousPanel;
+}};
+let assistantOpen = true;
+const setAssistantOpen = value => {assistantOpen = value;};
+const notice = () => {};
+const openContext = () => ({id:'wb_previous'});
+const calls = [];
+const navigate = name => calls.push(name);
+const window = {
+  OfferPilotAgent:{restoreTask:async id => {
+    assert.equal(id,'wb_target');
+    calls.push([previousPanel.hidden, assistantOpen]);
+  }},
+  OfferPilotComprehensive:{openSession:async id => calls.push(id)}
+};
+""" + function + """
+restoreRoute().then(() => {
+  assert.deepEqual(calls, [[true, false], 'ci_target', 'interview']);
+}).catch(error => {console.error(error); process.exitCode = 1;});
+"""
+        result = subprocess.run(
+            [shutil.which("node"), "-e", harness], capture_output=True,
+            text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_comprehensive_keeps_the_selected_job_context(self):
         result = self.open_interview({
             "interview_kind": "comprehensive", "interview_id": "ci_owned",

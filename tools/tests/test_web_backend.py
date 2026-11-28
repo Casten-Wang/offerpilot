@@ -3879,6 +3879,17 @@ class DeliverySyncTaskStateTests(unittest.TestCase):
             "items": [{"job_id": "job-1", "offerpilot_id": "v1", "company": "A", "title": "甲", "status": "sending"}],
         }]
 
+    def test_finished_batch_keeps_specific_sender_error_code(self):
+        store = self._Store(self._batch())
+        boss_state = {"task": None, "last_task": {"id": "task-1", "status": "completed"}}
+        with patch.object(
+            backend.offerpilot_runtime, "get_greetings",
+            return_value={"ok": True, "greetings": [{"id": "v1", "status": "error", "last_error_code": "no_chat_button"}]},
+        ):
+            backend._sync_deliveries(store, boss_state)
+        self.assertEqual(store.deliveries()[0]["items"][0]["error_code"], "no_chat_button")
+        self.assertEqual(store.deliveries()[0]["status"], "failed")
+
     def test_batch_task_still_running_or_queued_is_not_finalized(self):
         for status in ("running", "stopping", "queued", "pending"):
             with self.subTest(status=status):

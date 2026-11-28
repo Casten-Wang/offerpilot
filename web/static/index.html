@@ -88,8 +88,6 @@
             <nav id="wb-tasknav" class="wb-tasknav" aria-label="任务导航">
               <div class="wb-brand"><span class="wb-brand-mark" aria-hidden="true"></span><span>OfferPilot</span></div>
               <button type="button" id="wb-new-task" class="button button-quiet wb-new-task">新任务</button>
-              <h2 class="wb-tasknav-title" id="wb-tasknav-title">最近任务</h2>
-              <ul id="wb-task-list" class="wb-task-list" aria-labelledby="wb-tasknav-title"></ul>
               <div class="wb-tasknav-foot">
                 <button type="button" id="wb-nav-profile" class="wb-foot-link" aria-label="我的资料" data-wb-open="profile">我的资料</button>
                 <button type="button" id="wb-all-tools" class="wb-foot-link" aria-label="全部功能" data-wb-open="tools">全部功能</button>
@@ -121,7 +119,8 @@
                     <p class="wb-start-lede">输入你的目标，OfferPilot 会在当前工作台里分步完成：找岗位、准备材料、复核申请、练习面试，不用切换页面。</p>
                     <form id="wb-goal-form" class="wb-goal">
                       <label for="wb-goal-input" class="wb-visually-hidden">求职目标</label>
-                      <textarea id="wb-goal-input" rows="3" maxlength="12000" placeholder="例如：帮我找上海的 AI 应用岗位，准备申请材料，再练一轮面试。"></textarea>
+                      <textarea id="wb-goal-input" rows="3" maxlength="12000" aria-describedby="wb-goal-status" placeholder="例如：帮我找上海的 AI 应用岗位，准备申请材料，再练一轮面试。"></textarea>
+                      <p id="wb-goal-status" class="wb-notice" role="status" hidden></p>
                       <div class="wb-goal-actions">
                         <button type="button" id="wb-goal-material" class="button button-quiet">简历或项目资料</button>
                         <button type="button" id="wb-goal-paste-job" class="button button-quiet">粘贴岗位</button>
@@ -134,10 +133,6 @@
                       <button type="button" class="wb-intent" data-wb-intent="interview">练习面试</button>
                       <button type="button" class="wb-intent" data-wb-intent="notes">整理面经</button>
                     </div>
-                    <section class="wb-continue" aria-labelledby="wb-continue-title">
-                      <h3 id="wb-continue-title">继续未完成的任务</h3>
-                      <div id="wb-continue-list"></div>
-                    </section>
                   </div>
                   <aside class="wb-start-side" aria-label="资料与连接">
                     <section aria-labelledby="wb-side-materials-title">
@@ -151,6 +146,10 @@
                       <button type="button" id="wb-side-manage" class="button button-quiet button-small">管理连接</button>
                     </section>
                   </aside>
+                </section>
+                <section id="wb-task-history" aria-labelledby="wb-task-history-title" hidden>
+                  <h2 id="wb-task-history-title">任务记录</h2>
+                  <ul id="wb-task-list" class="wb-task-list" aria-labelledby="wb-task-history-title"></ul>
                 </section>
                 <section id="wb-jobs" class="wb-step-panel" aria-labelledby="wb-jobs-title" hidden>
                   <div class="wb-heading"><div><h2 id="wb-jobs-title">候选岗位</h2><p id="wb-jobs-sub" class="wb-sub">从已有岗位中选择一个，再继续准备材料</p></div></div>
@@ -209,6 +208,7 @@
                       <span class="wb-sub">尚未发送</span>
                     </footer>
                   </section>
+                  <section id="wb-resume-approval-slot" aria-label="简历保存复核"></section>
                 </section>
                 <section id="wb-review" class="wb-step-panel" aria-labelledby="wb-review-title" hidden>
                   <div class="wb-heading"><div><h2 id="wb-review-title">核对本次发送</h2><p class="wb-sub">核对对象与实际文案后再确认；对方将看到这里显示的文案。</p></div></div>
@@ -232,7 +232,7 @@
                 <section id="wb-business-result" aria-label="业务处理结果" hidden></section>
                 <div id="wb-content-host"></div><div id="wb-result-host"></div>
               </div>
-              <aside id="wb-assistant" class="wb-assistant" aria-label="任务对话"><div class="wb-heading"><div><h3>任务对话</h3><p class="wb-sub">工作区保留当前材料与进度；也可以在这里告诉助手下一步。</p></div></div><details id="wb-history"><summary>历史会话</summary></details><div id="wb-assistant-host"></div></aside>
+              <aside id="wb-assistant" class="wb-assistant" aria-label="任务对话"><div class="wb-heading"><div><h3>任务对话</h3><p class="wb-sub">工作区保留当前材料与进度；也可以在这里告诉助手下一步。</p></div></div><div id="wb-assistant-host"></div></aside>
             </div>
             </div>
           </section>
@@ -483,13 +483,16 @@
                 <div id="wa-note-messages"></div>
               </details>
               <div class="wa-thread">
-                <div id="wa-messages" class="wa-messages" role="log" aria-live="polite" aria-relevant="additions text" aria-label="对话记录"></div>
-                <button type="button" id="wa-jump" class="button button-quiet button-small wa-jump" hidden>新回复 ↓</button>
+                <div id="wa-thread-scroll" class="wa-thread-scroll">
+                  <div id="wa-messages" class="wa-messages" role="log" aria-live="polite" aria-relevant="additions text" aria-label="对话记录"></div>
+                  <section id="wa-recommendations" class="wa-recommendations" aria-label="推荐岗位"></section>
+                  <details id="wa-process" class="wa-process"><summary>执行过程 <span id="wa-event-count"></span></summary><ol id="wa-events"></ol></details>
+                  <div id="wa-guidance" class="wa-guidance" aria-label="下一步建议" hidden></div>
+                </div>
+                <button type="button" id="wa-jump" class="button button-quiet button-small wa-jump" hidden>回到最新 ↓</button>
               </div>
               <div id="wa-activity" class="wa-activity" role="status" hidden><span class="wa-quiet-dots" aria-hidden="true"><i></i><i></i><i></i></span><span id="wa-activity-label">正在处理</span></div>
               <div id="wa-gui-sync" class="wa-gui-sync" role="status" hidden></div>
-              <div id="wa-guidance" class="wa-guidance" aria-label="下一步建议" hidden></div>
-              <div id="wa-recommendations" class="wa-recommendations"></div>
               <div id="wa-approval" class="wa-approval" hidden></div>
               <section id="wa-material-progress" class="wa-material-progress" aria-label="材料整理进度" hidden>
                 <strong id="wa-material-heading"></strong>
@@ -497,7 +500,9 @@
                 <ol id="wa-material-steps" class="wa-material-steps" aria-label="整理阶段"></ol>
                 <div class="wa-composer-actions"><button type="button" id="wa-view-material" class="button button-quiet button-small" hidden>查看整理结果</button><button type="button" id="wa-retry-material" class="button button-quiet button-small" hidden>重新整理原材料</button></div>
               </section>
-              <details id="wa-process" class="wa-process"><summary>执行过程 <span id="wa-event-count"></span></summary><ol id="wa-events"></ol></details>
+              <div id="wa-inline-material">
+                <details id="wa-inline-material-review"><summary>材料复核</summary></details>
+              </div>
               <form id="wa-form" class="wa-composer">
                 <div id="wa-context" class="wa-context"></div>
                 <label for="wa-input" class="wa-input-label">发送给 OfferPilot</label>
@@ -506,6 +511,7 @@
               </form>
               <form id="wa-material-form" class="wa-material-form" hidden>
                 <h4>补充材料</h4>
+                <p id="wa-material-target" class="wa-notice"></p>
                 <p class="wa-notice">项目整理会生成背景、岗位匹配方向和带原文依据的核心贡献。核对并保存到经历库后，再按具体岗位生成简历和招呼语。</p>
                 <label for="wa-existing-material">已确认材料</label><select id="wa-existing-material"><option value="">选择已有项目或经历</option></select>
                 <button type="button" id="wa-use-material" class="button button-quiet button-small">直接用于申请草稿</button>
@@ -1544,7 +1550,7 @@
               <section id="cu-project-review" hidden><h4>确认实际属于你的经历表述</h4><p class="career-message" id="cu-project-positioning"></p><p class="career-message" id="cu-project-summary"></p><p class="hint" id="cu-coverage"></p><div id="cu-claims"></div><p class="hint">只勾选你实际负责且愿意在简历中陈述的工作。模型整理的表述仍需你核对。</p><button class="button" id="cu-start-readiness" type="button">确认所选经历，生成简历预览</button></section>
               </section>
               <section id="cu-resume-preview"><h4>4. 预览与导出</h4><fieldset class="cu-template-choice"><legend>选择简历模板（A4 单栏）</legend><label><input type="radio" name="cu-template" value="professional" checked><span><strong>专业墨蓝</strong><small>清晰层级，克制点缀</small></span></label><label><input type="radio" name="cu-template" value="classic"><span><strong>经典黑白</strong><small>宋体正文，黑白打印</small></span></label></fieldset><p class="hint">模板同时用于预览、打印和 PDF 导出；切换样式保留当前正文。</p><p class="notice">请核对本人资料与经历表述。当前根据个人资料和你确认的经历生成简历，未进行面试或能力评估。</p><div class="cu-preview-frame"><article class="cu-document resume-sheet" id="cu-markdown" aria-label="简历正文预览" data-resume-template="professional"><p class="resume-contact">在左侧勾选经历并生成草稿，或从版本记录中选择一份已保存简历后，此处将实时渲染标准 A4 简历排版。</p></article></div><label class="cu-check"><input type="checkbox" id="cu-save-confirmed">我已核对资料与经历表述，确认保存这一版本。</label><button class="button" id="cu-save-version" type="button">确认并保存简历版本</button></section>
-              <section id="cu-saved-resume" hidden><h4>已保存的简历版本</h4><p class="hint" id="cu-version-label"></p><div class="career-actions"><button class="button button-quiet" id="cu-download" type="button">下载 Markdown</button><button class="button button-quiet" id="cu-download-pdf" type="button">下载 PDF</button><button class="button button-quiet" id="cu-print" type="button">打印 / 导出 PDF</button><button class="button button-quiet" id="cu-regenerate" type="button">用最新个人资料生成新版</button><button class="button" id="cu-start-formal" type="button" hidden>基于此版本开始正式模拟面试</button></div></section>
+              <section id="cu-saved-resume" hidden><h4>已保存的简历版本</h4><p class="hint" id="cu-version-label"></p><div class="career-actions"><button class="button button-quiet" id="cu-download" type="button">下载 Markdown</button><button class="button button-quiet" id="cu-download-pdf" type="button">下载 PDF</button><button class="button button-quiet" id="cu-print" type="button">打印 / 导出 PDF</button><button class="button button-quiet" id="cu-regenerate" type="button">用最新个人资料生成新版</button><button class="button" id="cu-start-formal" type="button" hidden>基于此版本开始正式模拟面试</button><button class="button button-quiet" id="cu-delete-version" type="button">删除版本</button></div></section>
               <section id="cu-history" hidden><h4>简历版本记录</h4><div id="cu-versions"></div></section>
             </div>
           </section>

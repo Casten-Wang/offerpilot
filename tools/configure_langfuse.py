@@ -35,7 +35,7 @@ def main():
         url = (args.base_url or input("Langfuse base URL: ")).strip().rstrip("/")
         public = getpass.getpass("Langfuse public key (hidden): ").strip()
         secret = getpass.getpass("Langfuse secret key (hidden): ").strip()
-        sys.path.insert(0, str(ROOT.parent))
+        sys.path.insert(0, str(ROOT))
         from interview_agent.langfuse_monitor import configured
         values = {"LANGFUSE_BASE_URL": url, "LANGFUSE_PUBLIC_KEY": public, "LANGFUSE_SECRET_KEY": secret}
         os.environ.update(values)

@@ -317,7 +317,9 @@
       headers:{Accept:'application/json', ...(data ? {'Content-Type':'application/json'}:{})},
       ...(data ? {body:JSON.stringify({...data,mode:'user'})}:{})});
     const value = await r.json();
-    if (!r.ok || value.ok !== true) throw new Error(value.error || '操作未完成，请刷新后重试。');
+    if (!r.ok || value.ok !== true) {
+      throw Object.assign(new Error(value.error || '操作未完成，请刷新后重试。'), {status:r.status});
+    }
     return value;
   }
   async function knowledgeStatus(valid) {
@@ -399,7 +401,12 @@
     await loadVersions(valid);
     const saved=safeLocalGet(key('version'));
     if (saved && /^resume_[a-f0-9]{24}$/.test(saved)) {
-      const value=await api(`/resumes/${saved}`); if(valid())showVersion(value);
+      try {
+        const value=await api(`/resumes/${saved}`); if(valid())showVersion(value);
+      } catch(error) {
+        if(error.status!==404)throw error;
+        if(valid())safeLocalSet(key('version'), '');
+      }
     }
     const id=safeLocalGet(key('project'));
     if (id && /^project_[a-f0-9]{32}$/.test(id)) await projectStatus(id,valid);
@@ -629,6 +636,24 @@
   $('save-version').addEventListener('click',()=>run(async valid=>{if(!$('save-confirmed').checked)throw new Error('请核对预览并勾选保存确认。');const value=await api(`/resume-drafts/${draft.draft_id}/save`,{confirmed:true});if(valid()){showVersion(value);await loadVersions(valid);window.OfferPilotWorkbench?.onMutation('save_version',value);message('简历版本已保存，可以下载或打印；后续修改会保存为新版本。');}}));
   $('start-formal').addEventListener('click',()=>run(v=>startInterview(version.interview_material_id,'mock_interview',v)));
   $('regenerate').addEventListener('click',()=>run(v=>makeDraft(v,version.material_id)));
+  $('delete-version').addEventListener('click',()=>{
+    if(busy||!version)return;
+    const {resume_version_id:id,job_snapshot:job,created_at:created}=version;
+    const label=`${job?.company ? job.company+' / ' : ''}${job?.role || '简历'}`;
+    if(!window.confirm(`删除正式简历「${label}」？\n保存时间 ${new Date(created).toLocaleString()}\n版本编号 ${id}`))return;
+    run(async valid=>{
+      await api(`/resumes/${encodeURIComponent(id)}/delete`,{confirmed:true});
+      if(!valid())return;
+      clearResume();
+      await loadVersions(valid);
+      if(!valid())return;
+      window.OfferPilotWorkbench?.refresh();
+      const agent=window.OfferPilotAgent;
+      const taskId=agent?.snapshot()?.id;
+      if(taskId)await agent.refreshTaskProgress(taskId);
+      message('正式简历版本已删除。');
+    });
+  });
   $('download').addEventListener('click',()=>{if(!version)return;const url=URL.createObjectURL(new Blob([version.markdown],{type:'text/markdown;charset=utf-8'}));const a=node('a');a.href=url;a.download=`${version.resume_version_id}.md`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});
   document.querySelectorAll('[name="cu-template"]').forEach(input=>input.addEventListener('change',()=>{
     if(!input.checked)return;resumeTemplate=input.value;safeLocalSet(key('template'),resumeTemplate);

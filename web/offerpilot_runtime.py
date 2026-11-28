@@ -259,11 +259,13 @@ def get_greetings(ids: Any) -> dict[str, Any]:
             continue
         greeting = str(row.get("greeting") or "")[:600]
         selection = str(row.get("greeting_selection") or "")
+        error_code = str(row.get("last_error_code") or "")
         greetings.append({
             "id": job_id,
             "company": str(row.get("company") or "")[:200],
             "title": str(row.get("title") or "")[:200],
             "status": str(row.get("status") or "")[:40],
+            "last_error_code": error_code if re.fullmatch(r"[a-z0-9_]{1,64}", error_code) else "",
             "greeting": greeting,
             "selection": selection[:40],
             "style_issues": _style_issues(row.get("greeting_style_issues")),
@@ -3826,6 +3828,7 @@ SYNC_PLATFORMS = ("boss", "zhilian", "liepin")
 HR_SYNC_MIN_INTERVAL_SECONDS = 30.0
 
 _sync_state_lock = threading.Lock()
+_sync_browser_lock = threading.Lock()
 _sync_state: dict[str, Any] = {
     "syncing": False,
     "platform": None,
@@ -3834,8 +3837,8 @@ _sync_state: dict[str, Any] = {
     "finished_at": None,
     "error": None,
 }
-# One worker per platform: different platforms read in parallel (each has its
-# own frequency limit), while the same platform is never read twice at once.
+# One worker per platform, serialized around the shared browser runtime.
+# A platform is never read twice at once.
 _sync_queue: list[str] = []      # in-flight platforms, for diagnostics
 _sync_queued: set[str] = set()   # the same as a set, for O(1) dedupe
 _sync_threads: dict[str, threading.Thread] = {}
@@ -4014,25 +4017,31 @@ def _run_conversations_sync(platform: str) -> dict[str, str]:
     sources: dict[str, str] = {}
     errors: dict[str, str] = {}
     try:
-        if platform == "all":
-            result = list_all_conversations()
-            entries = result.get("platforms") or []
-            for entry in entries:
-                name = str(entry.get("platform") or "")
-                if name not in SYNC_PLATFORMS:
-                    continue
-                if entry.get("available"):
-                    sources[name] = str(entry.get("source") or "dom")
+        if str(VENDOR_SRC) not in sys.path:
+            sys.path.insert(0, str(VENDOR_SRC))
+        from offerpilot.browser.ownership import browser_execution  # type: ignore
+
+        with _sync_browser_lock:
+            with browser_execution(wait=CHAT_LIST_TIMEOUT_SECONDS):
+                if platform == "all":
+                    result = list_all_conversations()
+                    entries = result.get("platforms") or []
+                    for entry in entries:
+                        name = str(entry.get("platform") or "")
+                        if name not in SYNC_PLATFORMS:
+                            continue
+                        if entry.get("available"):
+                            sources[name] = str(entry.get("source") or "dom")
+                        else:
+                            errors[name] = str(entry.get("error") or "无法读取该平台会话")
+                    if not entries and result.get("error"):
+                        errors["all"] = str(result.get("error"))
                 else:
-                    errors[name] = str(entry.get("error") or "无法读取该平台会话")
-            if not entries and result.get("error"):
-                errors["all"] = str(result.get("error"))
-        else:
-            result = list_conversations(platform)
-            if result.get("ok") and result.get("available"):
-                sources[platform] = str(result.get("source") or "dom")
-            else:
-                errors[platform] = str(result.get("error") or "无法读取该平台会话")
+                    result = list_conversations(platform)
+                    if result.get("ok") and result.get("available"):
+                        sources[platform] = str(result.get("source") or "dom")
+                    else:
+                        errors[platform] = str(result.get("error") or "无法读取该平台会话")
     except Exception as exc:  # one platform's failure never stops the queue
         errors[platform] = _redact_contacts(f"{type(exc).__name__}: {exc}")[:300]
     finished = _hr_now()
@@ -4109,8 +4118,8 @@ def _run_sync_worker(platform: str) -> None:
 def start_conversations_sync(platform: Any = "all") -> dict[str, Any]:
     """Start a background incremental refresh for one platform (or all).
 
-    Different platforms read in parallel; one platform is never read twice at
-    the same time.  A platform whose last successful sync is younger than
+    Platforms share one browser runtime, so their reads are serialized. A
+    platform whose last successful sync is younger than
     ``HR_SYNC_MIN_INTERVAL_SECONDS`` is skipped, so opening the page and
     pressing refresh in quick succession does not re-read the platform.
     """

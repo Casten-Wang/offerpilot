@@ -122,7 +122,10 @@ class WorkbenchWorkflow:
                 signal.clear()
                 current_version = self.versions.get(sid, 0)
                 if version != current_version:
-                    data = self.get(sid)
+                    try:
+                        data = self.get(sid)
+                    except NotFoundError:
+                        return
                     view = self.view(data)
                     yield frame("snapshot", {"events": [e for e in data["events"] if e["cursor"] > after], "view": view}, view["cursor"])
                     version, after, status = current_version, view["cursor"], view["status"]
@@ -149,7 +152,18 @@ class WorkbenchWorkflow:
                 self.signals.pop(sid)
 
     def get(self, sid):
-        return self.records.get("wb_conversation", sid)
+        data = self.records.get("wb_conversation", sid)
+        saved = data.get("saved_versions") or []
+        selected_version = data.get("resume_version_id")
+        version_ids = {item["resume_version_id"] for item in saved}
+        if selected_version:
+            version_ids.add(selected_version)
+        if version_ids:
+            existing = self.records.existing("resume", version_ids)
+            if selected_version and selected_version not in existing:
+                data["resume_version_id"] = None
+            data["saved_versions"] = [item for item in saved if item["resume_version_id"] in existing]
+        return data
 
     def lock(self, sid):
         return self.locks.setdefault(sid, asyncio.Lock())
@@ -168,25 +182,46 @@ class WorkbenchWorkflow:
         job, material = self.selected(data)
         materials = self.materials(public=True)
         artifacts = data.get("artifacts") or []
-        saved_versions = data.get("saved_versions") or []
+        binding = self.binding(data, selection=(job, material)) if job and material else None
+        latest = {a["kind"]: a for a in artifacts}
+        current_artifacts = {kind: a["id"] for kind, a in latest.items() if binding and a.get("binding") == binding}
+        matching_resumes = {a["id"] for a in artifacts if binding and a["kind"] == "resume" and a.get("binding") == binding}
+        saved_versions = [v for v in data.get("saved_versions", []) if v.get("artifact_id") in matching_resumes]
+        sent = bool(job and job["id"] in source.get("sent_job_ids", []))
         profile_confirmed = bool(profile.get("truth_confirmed"))
         has_profile_name = bool((profile.get("basic") or {}).get("name"))
         job_count = int(source.get("job_count", len(source.get("jobs") or [])))
         material_count = len(materials)
-        has_resume = any(a.get("kind") == "resume" for a in artifacts)
-        has_greeting = any(a.get("kind") == "greeting" for a in artifacts)
+        has_resume = "resume" in current_artifacts
+        has_greeting = "greeting" in current_artifacts
         pending_queue_count = int(source.get("approval_queue_count", 0))
         mail_count = len(source.get("mails") or [])
         interview_count = len(source.get("interviews") or [])
-        if not profile_confirmed or not has_profile_name:
+        comprehensive_session_id = None
+        comprehensive_recap_ready = False
+        try:
+            comprehensive_session_id = self.records.get("ci_task_session", data["id"])["session_id"]
+            comprehensive_recap_ready = bool(self.records.get("ci_debrief", comprehensive_session_id))
+        except NotFoundError:
+            pass
+        goal = self.task_goal(data)
+        if comprehensive_session_id:
+            next_step = "查看本轮面试复盘" if comprehensive_recap_ready else "继续本轮模拟面试"
+        elif goal == "notes":
+            next_step = "围绕本次面经目标查看收藏正文或提炼问题"
+        elif goal == "interview" or sent:
+            next_step = "围绕当前岗位准备面试、练习或查看复盘"
+        elif not profile_confirmed or not has_profile_name:
             next_step = "先导入简历或填写个人资料（至少填写真实姓名并确认）"
         elif job_count == 0:
             next_step = "还没有目标岗位，可直接在对话中粘贴 JD 录入，或打开平台采集向导"
+        elif not job and data.get("recommendations"):
+            next_step = "已经推荐候选岗位，先对比职责和经验要求，再选定目标"
         elif material_count == 0:
             next_step = "还没有已确认的项目或工作经历，可在对话里上传/粘贴经历材料，或核验 GitHub 项目"
         elif not job or not material:
             next_step = "请从已有岗位和已确认经历中各选定一项，随后即可生成定制简历与招呼语"
-        elif not has_resume:
+        elif not has_resume or not has_greeting:
             next_step = "目标岗位与经历已就绪，可直接生成定制简历与招呼语草稿"
         elif not saved_versions:
             next_step = "已有最新草稿，可继续微调、核对保存正式简历版本，或同步招呼语到发送队列"
@@ -197,74 +232,127 @@ class WorkbenchWorkflow:
             "has_profile_name": has_profile_name,
             "job_count": job_count,
             "selected_job": bool(job),
+            "job_title": (job or {}).get("title") or "",
             "material_count": material_count,
             "materials": [{"material_id": m["material_id"], "name": m.get("name") or "已确认经历"} for m in materials[:10]],
             "selected_material": bool(material),
             "artifact_count": len(artifacts),
             "has_resume_artifact": has_resume,
             "has_greeting_artifact": has_greeting,
+            "greeting_artifact_id": current_artifacts.get("greeting"),
+            "draft_check_failed": data["draft_check_binding"] == binding if "draft_check_binding" in data else None,
             "saved_version_count": len(saved_versions),
+            "saved_resume_version_id": saved_versions[-1]["resume_version_id"] if saved_versions else None,
+            "application_sent": sent,
+            "task_goal": goal,
             "pending_queue_count": pending_queue_count,
             "mail_count": mail_count,
             "interview_count": interview_count,
+            "comprehensive_session_id": comprehensive_session_id,
+            "comprehensive_recap_ready": comprehensive_recap_ready,
             "recommended_next_step": next_step,
         }
 
+    @staticmethod
+    def task_goal(data):
+        goal = next((m["text"] for m in data.get("messages", []) if m["role"] == "user"
+                     and not m["text"].startswith("补充材料：")), data.get("title", "")).strip()
+        application = re.search(r"找岗位|搜岗位|推荐.{0,8}岗位|筛选岗位|投递|申请材料|准备申请|招呼语|定制简历", goal)
+        if (not application or goal.startswith(("只", "仅", "/面经"))) and re.search(r"面经|小红书.{0,8}笔记", goal):
+            return "notes"
+        if not application and re.search(r"模拟面试|练.{0,2}面试|面试复盘|复盘面试|面试题单|准备面试", goal):
+            return "interview"
+        return "application"
+
     def guidance(self, data, progress):
-        """基于当前真实进度生成可在对话流直接点击的 GUI/LUI 协同引导动作。"""
+        """按任务目标和已确认的进度排列下一步动作。"""
         if data.get("status") in {"queued", "running", "committing", "stopping", "waiting_approval"}:
             return []
-        actions = []
-        if not progress["profile_confirmed"] or not progress["has_profile_name"]:
+
+        def guide(id, label, kind, **params):
+            return {"id": id, "label": label, "kind": kind, **params}
+
+        role = "「" + progress["job_title"] + "」" if progress["job_title"] else "当前岗位"
+        results = {r["tool"] for r in data.get("business_results", []) if r.get("result", {}).get("ok") is not False}
+        if progress["comprehensive_session_id"]:
+            ready = progress["comprehensive_recap_ready"]
             actions = [
-                {"id": "guide_profile_import", "label": "上传简历自动提取资料", "kind": "capability", "capability": "profile_import", "primary": True},
-                {"id": "guide_profile_form", "label": "手动填写并确认资料", "kind": "capability", "capability": "profile"},
-                {"id": "guide_overview", "label": "让助手梳理当前进度", "kind": "prompt", "text": "帮我查看当前工作区进度，并告诉我第一步该怎么准备"},
+                guide("guide_interview_review" if ready else "guide_interview_resume",
+                      "查看本轮面试复盘" if ready else "继续本轮模拟面试", "capability", capability="interview",
+                      interview_kind="comprehensive", interview_id=progress["comprehensive_session_id"], show_recap=ready),
+                guide("guide_interview_questions", "准备面试题单", "capability", capability="worksheet"),
             ]
+        elif progress["task_goal"] == "notes":
+            notes = guide("guide_notes", "打开面经收藏", "capability", capability="notes")
+            if results & {"collect_note", "read_note"}:
+                actions = [guide("guide_note_digest", "提炼面经里的高频问题", "prompt",
+                                 text="根据本任务刚阅读或收藏的面经，提炼高频问题。若正文还未读到，请先读取，再按原文归纳。"), notes]
+            else:
+                actions = [notes, guide("guide_note_link", "粘贴面经链接", "compose", prefill="请帮我收藏这条面经：")]
+        elif progress["task_goal"] == "interview" or progress["application_sent"]:
+            review = bool(results & {"finish_mock_interview", "review_transcript"})
+            session = (data.get("source") or {}).get("interview_session") or {}
+            if data.get("interview_id") and data["interview_id"] == session.get("id"):
+                review = review or session.get("user_status") in {"debriefed", "drilling"}
+            actions = [
+                guide("guide_interview_review", "查看本轮面试复盘", "capability", capability="debrief") if review else
+                guide("guide_interview", f"为{role}准备面试", "capability", capability="interview", interview_kind="comprehensive"),
+                guide("guide_interview_questions", "准备面试题单", "capability", capability="worksheet"),
+            ]
+        elif not progress["profile_confirmed"] or not progress["has_profile_name"]:
+            actions = [guide("guide_profile_import", "上传简历自动提取资料", "capability", capability="profile_import"),
+                       guide("guide_profile_form", "手动填写并确认资料", "capability", capability="profile")]
         elif progress["job_count"] == 0:
             actions = [
-                {"id": "guide_paste_jd", "label": "在对话中粘贴 JD 录入", "kind": "compose", "prefill": "请帮我录入这个目标岗位 JD：\n", "placeholder": "把公司、岗位名称和 JD 正文粘贴到这里，发给助手即可自动解析入库…", "primary": True},
-                {"id": "guide_collect_jobs", "label": "打开平台采集向导", "kind": "capability", "capability": "collect"},
-                {"id": "guide_jobs_form", "label": "打开岗位池表单", "kind": "capability", "capability": "jobs"},
+                guide("guide_paste_jd", "在对话中粘贴 JD 录入", "compose", prefill="请帮我录入这个目标岗位 JD：\n"),
+                guide("guide_collect_jobs", "打开平台采集向导", "capability", capability="collect"),
             ]
-        elif progress["material_count"] == 0:
+        elif not progress["selected_job"]:
+            recommendations = data.get("recommendations") or []
+            if recommendations:
+                names = "、".join(f"{r['job'].get('company') or ''} {r['job'].get('title') or ''}".strip()
+                                 for r in recommendations)
+                actions = [guide("guide_compare_jobs", "对比推荐岗位", "prompt",
+                                 text=f"对比刚推荐的岗位（{names}），按核心职责、匹配经历和待核实要求给出差异。"),
+                           guide("guide_adjust_filters", "调整推荐条件", "compose", prefill="请按这些条件重新推荐岗位：")]
+            else:
+                actions = [guide("guide_recommend_jobs", "推荐匹配岗位", "prompt",
+                                 text="从已有岗位中结合本任务目标和我的资料，推荐最多 3 个匹配岗位，并说明理由和缺口。")]
+            actions.append(guide("guide_select_job", "去岗位池选择岗位", "capability", capability="jobs"))
+        elif not progress["selected_material"]:
+            add = guide("guide_add_material", f"补充{role}所需经历", "material")
             actions = [
-                {"id": "guide_material_chat", "label": "在对话里提交项目经历", "kind": "material", "primary": True},
-                {"id": "guide_github", "label": "连接 GitHub 核验项目", "kind": "capability", "capability": "github"},
-                {"id": "guide_exp_details", "label": "按类型录入经历", "kind": "capability", "capability": "experience_details"},
-            ]
-        elif not progress["selected_job"] or not progress["selected_material"]:
-            if not progress["selected_job"]:
-                actions.append({"id": "guide_recommend_jobs", "label": "让助手推荐 3 个匹配岗位", "kind": "prompt", "text": "从已有岗位中结合我的资料推荐 3 个最匹配的岗位，并说明理由和缺口", "primary": True})
-                actions.append({"id": "guide_select_job", "label": "去岗位池选择岗位", "kind": "capability", "capability": "jobs"})
-            if not progress["selected_material"]:
-                actions.append({"id": "guide_pick_material", "label": "列出已确认经历供选择", "kind": "prompt", "text": "列出我已确认的项目经历，帮我选定一份用于准备申请材料", "primary": progress["selected_job"]})
-                actions.append({"id": "guide_add_material", "label": "补充新项目经历", "kind": "material"})
-        elif not progress["has_resume_artifact"]:
+                guide("guide_pick_material", f"为{role}选择经历", "capability", capability="application", select_material=True),
+                add,
+            ] if progress["material_count"] else [add, guide("guide_exp_details", "按类型录入经历", "capability", capability="experience_details")]
+        elif not progress["has_resume_artifact"] or not progress["has_greeting_artifact"]:
             actions = [
-                {"id": "guide_draft_app", "label": "生成定制简历与招呼语草稿", "kind": "prompt", "text": "为当前选定的岗位和已确认经历生成定制简历与招呼语草稿", "primary": True},
-                {"id": "guide_job_detail", "label": "查看岗位详情与匹配差距", "kind": "prompt", "text": "查看当前目标岗位的详细要求，并对比我的已确认经历"},
-            ]
-        elif not progress["saved_version_count"]:
-            actions = [
-                {"id": "guide_save_resume", "label": "保存当前最新简历版本", "kind": "prompt", "text": "请帮我保存当前最新简历版本", "primary": True},
-                {"id": "guide_revise_draft", "label": "微调简历要点或招呼语", "kind": "compose", "prefill": "请帮我把简历和招呼语调整一下：", "placeholder": "说明想调整的重点、表达或语气…"},
-                {"id": "guide_review_greeting", "label": "核对并同步招呼语", "kind": "capability", "capability": "queue"},
+                guide("guide_draft_app", f"为{role}生成申请草稿", "prompt",
+                      text="为当前选定的岗位和已确认经历生成定制简历与招呼语草稿。"),
+                guide("guide_job_detail", "核对岗位要求和差距", "prompt",
+                      text="查看当前目标岗位的详细要求，并对比我为这个岗位选定的已确认经历。"),
             ]
         else:
-            saved_id = (data.get("saved_versions") or [])[-1]["resume_version_id"]
             actions = [
-                {"id": "guide_sync_delivery", "label": "复核并发送招呼语", "kind": "capability", "capability": "queue", "primary": True},
-                {"id": "guide_version_interview", "label": "基于这份简历模拟面试", "kind": "prompt", "text": f"基于简历版本 {saved_id} 开始一场模拟面试"},
-                {"id": "guide_export_pdf", "label": "导出 / 打印简历 PDF", "kind": "capability", "capability": "resume"},
+                guide("guide_review_greeting", f"复核{role}的招呼语", "greeting_review",
+                      artifact_id=progress["greeting_artifact_id"]),
+                guide("guide_revise_draft", "修改简历要点", "compose", prefill="请调整当前岗位的简历要点：",
+                      placeholder="说明要调整的重点或表达，沿用已确认的经历。"),
             ]
+            saved_id = progress["saved_resume_version_id"]
+            if saved_id:
+                actions.append(guide("guide_version_interview", "基于这份简历模拟面试", "prompt",
+                                     text=f"基于简历版本 {saved_id} 开始一场模拟面试"))
+            else:
+                actions.append(guide("guide_save_resume", "保存当前简历版本", "prompt", text="请帮我保存当前最新简历版本"))
         last_ui = (data.get("ui_actions") or [])[-1:]
-        if last_ui and last_ui[0].get("run_id") == data.get("run_id"):
+        if len(actions) < 3 and last_ui and last_ui[0].get("run_id") == data.get("run_id"):
             cap = last_ui[0].get("capability")
             if cap and not any(a.get("capability") == cap for a in actions):
                 label = dict((r[0], r[1]) for r in CAPABILITIES).get(cap, "对应表单")
-                actions.insert(0, {"id": f"guide_ui_{cap}", "label": f"打开「{label}」", "kind": "capability", "capability": cap})
-        return actions[:4]
+                actions.append(guide(f"guide_ui_{cap}", f"打开「{label}」", "capability", capability=cap))
+        actions[0]["primary"] = True
+        return actions
 
     def view(self, data):
         progress = self.workspace_progress(data)
@@ -289,6 +377,22 @@ class WorkbenchWorkflow:
     def listing(self):
         return [{key: row.get(key) for key in ("id", "title", "mode", "status", "updated_at")}
                 for row in self.records.list("wb_conversation")]
+
+    async def delete(self, sid):
+        async with self.lock(sid):
+            data = self.get(sid)
+            task = self.tasks.get(sid)
+            if data["status"] in {"queued", "running", "committing", "stopping"} or (task and not task.done()):
+                raise ConflictError("Stop the running conversation before deleting it")
+            run_ids = {event.get("run_id") for event in data["events"]} | {data.get("run_id")}
+            for run_id in sorted(run_ids - {None}):
+                config = self.config({"id": sid, "run_id": run_id})
+                await self.graph.checkpointer.adelete_thread(config["configurable"]["thread_id"])
+            self.records.delete("wb_conversation", sid, related_kinds=("ci_task_session",))
+            self.tasks.pop(sid, None)
+            self.live_text.pop(sid, None)
+            self.versions.pop(sid, None)
+            self.notify(sid)
 
     def overview(self):
         def all_records(kind):
@@ -341,7 +445,10 @@ class WorkbenchWorkflow:
             for key, value in context.model_dump(exclude_none=True).items():
                 data[key] = value or None
             self.validate_context(data)
-            if data.get("pending") and previous != self.binding(data):
+            changed = previous != self.binding(data)
+            if changed and "draft_check_binding" not in data:
+                data["draft_check_binding"] = ""
+            if data.get("pending") and changed:
                 data["approvals"][data["pending"]["id"]] = "invalidated"
                 data.update(pending=None, status="waiting_input")
             self.put(data)
@@ -367,8 +474,8 @@ class WorkbenchWorkflow:
         material = next((m for m in self.materials() if m["material_id"] == data.get("material_id")), None)
         return job, material
 
-    def binding(self, data):
-        job, material = self.selected(data)
+    def binding(self, data, *, selection=None):
+        job, material = self.selected(data) if selection is None else selection
         extra = {key: data[key] for key in ("resume_version_id", "interview_id") if data.get(key)}
         return fingerprint({"job": job, "material": material,
                             "profile": data["source"].get("private_profile"), "generation": self.agent.generation, **extra})
@@ -427,7 +534,7 @@ class WorkbenchWorkflow:
                 data["approvals"][data["pending"]["id"]] = "invalidated"
                 if data.get("material_run", {}).get("status") == "waiting_approval":
                     data["material_run"].update(status="invalidated", message="要求已变化，请重新整理并核对。")
-            data.update(pending=None, status="queued", error_code=None, steps=0, observations=[],
+            data.update(pending=None, status="queued", error_code=None, steps=0, observations=[], draft_check_binding="",
                         run_id="run_" + uuid.uuid4().hex, attachment=payload if attachment else None, business_calls={})
             if attachment:
                 data["material_attachment"] = deepcopy(payload)
@@ -858,6 +965,7 @@ class WorkbenchWorkflow:
         review = DraftReview.model_validate(await self.agent.decide("workbench_review", redact({
             "confirmed_claims": claims, "job": job, "draft": value}))).model_dump()
         if not review["supported"] or review["issues"]:
+            data["draft_check_binding"] = self.binding(data)
             return {"needs_input": "草稿的语义核对未通过，原草稿保留：" + "；".join(review["issues"] or ["证据支持仍需核对"])}
         if self.career is None:
             raise ValueError("Personal draft service is unavailable")

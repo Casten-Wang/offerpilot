@@ -259,6 +259,13 @@
   cursor: not-allowed;
 }
 
+.wb-shell .button:not(.button-quiet):not(.button-danger):disabled {
+  background: var(--accent-soft);
+  color: var(--mute);
+  border-color: var(--line);
+  opacity: 0.72;
+}
+
 .wb-shell .button-small {
   min-height: 30px;
   padding: 0 12px;
@@ -966,28 +973,13 @@ body[data-wb-capability="variants"] #cu-resume-panel {
   border-bottom: 0.5px solid var(--line);
 }
 
-.wb-assistant #wb-history {
-  flex: none;
-  margin-bottom: 10px;
-}
-
 .wb-assistant summary {
   font-size: 12px;
   color: var(--mute);
   cursor: pointer;
 }
 
-.wb-assistant .wa-sessions {
-  display: block;
-  padding: 8px 0;
-  width: auto;
-  border: 0;
-  max-height: 160px;
-  overflow: auto;
-  background: transparent;
-}
-
-.wb-assistant .wa-session-footer {
+.wb-assistant .wa-sessions[hidden] {
   display: none;
 }
 
@@ -1057,6 +1049,14 @@ body[data-wb-capability="variants"] #cu-resume-panel {
   min-height: 52px;
   max-height: 150px;
   font-size: 14px;
+}
+
+.wb-assistant #wa-send:disabled {
+  background: var(--accent-soft) !important;
+  color: var(--mute) !important;
+  border: 0.5px solid var(--line) !important;
+  opacity: 0.72 !important;
+  cursor: not-allowed;
 }
 
 .wb-assistant .wa-composer-actions {
@@ -1298,13 +1298,6 @@ body.wb-task-shell .wb-shell {
   background: var(--surface);
 }
 
-.wb-shell .wb-tasknav-title {
-  margin: 8px 6px 0;
-  font-size: 12px;
-  font-weight: var(--wa-medium, 500);
-  color: var(--mute);
-}
-
 .wb-task-list {
   display: flex;
   flex-direction: column;
@@ -1313,6 +1306,19 @@ body.wb-task-shell .wb-shell {
   padding: 0;
   list-style: none;
 }
+
+.wb-task-list > li:has(.wb-task-delete) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wb-task-list > li > .wb-task-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.wb-task-delete { flex: none; }
 
 .wb-task-item {
   display: flex;
@@ -1341,9 +1347,7 @@ body.wb-task-shell .wb-shell {
 .wb-task-title {
   display: block;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-weight: var(--wa-medium, 500);
 }
 
@@ -1529,8 +1533,8 @@ body.wb-task-shell .wb-shell {
 
 .wb-step[data-state="current"] .wb-step-mark {
   border-color: var(--wa-brand);
-  background: var(--wa-brand);
-  color: var(--mj-brand-ink);
+  background: var(--accent-soft);
+  color: var(--ink);
 }
 
 /* 已完成的步骤把连接线也染成品牌色，进度一眼可见；最后一步不占剩余宽度，
@@ -1630,37 +1634,6 @@ body.wb-task-shell .wb-shell {
 
 .wb-intent:hover {
   background: color-mix(in srgb, var(--accent-soft) 70%, var(--wa-brand) 12%);
-}
-
-.wb-continue {
-  margin-top: 22px;
-}
-
-.wb-continue-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 10px;
-  padding: 12px 16px;
-  border: 0.5px solid var(--line);
-  border-radius: 10px;
-}
-
-.wb-continue-row > div {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.wb-continue-row strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.wb-shell .wb-continue-row small {
-  color: var(--mute);
 }
 
 .wb-start-side {
@@ -1871,8 +1844,6 @@ body.wb-task-shell .wb-shell {
     border-bottom: 0.5px solid var(--line);
     overflow-x: auto;
   }
-  .wb-tasknav-title,
-  .wb-task-list,
   .wb-foot-legacy {
     display: none;
   }
@@ -2235,14 +2206,6 @@ body.wb-task-shell.offer-ui:not(#wa-theme-off) :is(#view-collect, #view-jobs, #v
   min-width: 0;
 }
 
-.wb-continue-row > .wb-icon {
-  color: var(--wa-brand);
-}
-
-.wb-continue-row > div {
-  flex: 1;
-}
-
 .wb-side-row {
   align-items: center;
 }
@@ -2400,7 +2363,7 @@ body.offer-ui:not(#wa-theme-off) .wb-shell .wb-segment-tab[aria-selected="true"]
 @media (max-width: 960px) {
   .wb-layout {
     display: grid;
-    grid-template-columns: minmax(300px, .92fr) minmax(360px, 1.08fr);
+    grid-template-columns: minmax(320px, 1fr) minmax(360px, 1fr);
     grid-template-rows: minmax(0, 1fr);
     overflow: hidden;
   }

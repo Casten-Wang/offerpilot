@@ -1573,31 +1573,6 @@ body.offer-ui:not(#wa-theme-off) #view-agent .wa-context button {
   font-size: 12px;
 }
 
-body.offer-ui:not(#wa-theme-off) #view-agent .wa-recommendations {
-  max-height: 240px;
-}
-
-body.offer-ui:not(#wa-theme-off) #view-agent .wa-job {
-  margin-top: 10px;
-  padding: 14px 16px;
-  border: 1px solid var(--mj-line);
-  border-radius: var(--mj-r-inner);
-  background: var(--mj-paper-2);
-  font-size: 14px;
-}
-
-body.offer-ui:not(#wa-theme-off) #view-agent .wa-job h4 {
-  
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--mj-ink);
-}
-
-body.offer-ui:not(#wa-theme-off) #view-agent .wa-job small {
-  color: var(--mj-mute);
-  font-size: 12px;
-}
-
 body.offer-ui:not(#wa-theme-off) #view-agent .wa-approval {
   padding: 14px 16px;
   border: 1px solid var(--mj-line);

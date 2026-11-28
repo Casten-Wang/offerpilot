@@ -97,6 +97,13 @@ def install_workbench_routes(app):
     async def get(sid: str):
         return workflow().view(workflow().get(sid))
 
+    @app.post("/v1/workbench/conversations/{sid}/delete")
+    async def delete(sid: str, data: dict):
+        if set(data) != {"confirmed"} or data["confirmed"] is not True:
+            raise ValueError("Confirm conversation deletion")
+        await workflow().delete(sid)
+        return {"ok": True}
+
     @app.get("/v1/workbench/conversations/{sid}/events")
     async def events(sid: str, after: int = 0):
         if after < 0:

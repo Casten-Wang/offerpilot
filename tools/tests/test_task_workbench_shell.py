@@ -32,7 +32,7 @@ def section(html, element_id):
 class TaskShellStructureTests(unittest.TestCase):
     def test_task_sidebar_replaces_numbered_navigation_inside_workbench(self):
         nav = section(HTML, "wb-tasknav")
-        for element_id in ("wb-new-task", "wb-task-list", "wb-nav-profile", "wb-all-tools", "wb-settings-button"):
+        for element_id in ("wb-new-task", "wb-nav-profile", "wb-all-tools", "wb-settings-button"):
             self.assertIn(f'id="{element_id}"', nav)
         self.assertIn('href="/?workbench=legacy"', nav)
         self.assertNotIn("nav-index", nav)
@@ -55,11 +55,18 @@ class TaskShellStructureTests(unittest.TestCase):
         self.assertIn('id="wb-goal-input"', start)
         intents = re.findall(r'data-wb-intent="([^"]+)"', start)
         self.assertEqual(intents, ["jobs", "application", "interview", "notes"])
-        self.assertIn('id="wb-continue-list"', start)
         self.assertIn('id="wb-side-materials"', start)
         self.assertIn('id="wb-side-connections"', start)
         # 意图按钮不跳出到专项页面链接
         self.assertNotIn("data-view-link", start)
+
+    def test_task_history_has_one_entry_in_the_unified_workbench(self):
+        shell = section(HTML, "wb-shell")
+        history = section(shell, "wb-task-history")
+        self.assertEqual(shell.count('id="wb-history-button"'), 1)
+        self.assertIn('id="wb-task-list"', history)
+        self.assertNotIn('id="wb-continue-list"', shell)
+        self.assertNotIn('id="wb-history"', shell)
 
     def test_job_picker_embeds_selection_entry_and_collection(self):
         jobs = section(HTML, "wb-jobs")

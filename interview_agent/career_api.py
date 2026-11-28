@@ -125,6 +125,13 @@ def install_career_routes(app, repo):
         fields = ("resume_version_id", "created_at", "markdown_sha256", "source_commit", "job_snapshot", "session_id")
         return {"items": [{k: row[k] for k in fields} for row in service().records.list("resume")]}
 
+    @app.post("/v1/career/resumes/{version_id}/delete")
+    async def resume_delete(version_id: str, data: dict):
+        if set(data) != {"confirmed"} or data["confirmed"] is not True:
+            raise ValueError("Confirm resume version deletion")
+        service().records.delete("resume", version_id)
+        return {"ok": True}
+
     @app.get("/v1/career/resumes/{version_id}")
     async def resume_version(version_id: str):
         version = service().records.get("resume", version_id)

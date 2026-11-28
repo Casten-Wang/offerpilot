@@ -27,7 +27,7 @@ def _client() -> RuntimeClient:
 
 def _ready() -> bool:
     from offerpilot.browser.ownership import browser_execution
-    # 各平台的后台读取会并行调用这里：短暂排队，不要一撞锁就报「浏览器正被占用」。
+    # 后台任务可能并发调用这里：短暂排队，不要一撞锁就报「浏览器正被占用」。
     with browser_execution(wait=READY_LOCK_WAIT_SECONDS):
         return ensure_runtime()
 

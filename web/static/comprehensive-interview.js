@@ -64,6 +64,7 @@
   };
 
   let sessionId = safeGet(STORAGE_KEY) || '';
+  let sessionSelection = 0;
   let currentView = null;
   let busy = false;
   let composing = false;
@@ -307,10 +308,14 @@
 
   function renderView(view, streamingText = null) {
     stopTransitionTimer();
+    const previous = currentView;
     currentView = view;
     if (!view) return;
     sessionId = view.session_id;
     safeSet(STORAGE_KEY, sessionId);
+    if (view.workbench_task_id && (previous?.session_id !== sessionId || previous?.debrief_ready !== view.debrief_ready)) {
+      window.OfferPilotAgent?.refreshTaskProgress(view.workbench_task_id);
+    }
 
     const statusBadge = $('status-badge');
     if (statusBadge) {
@@ -386,22 +391,24 @@
     if (pauseBtn) pauseBtn.hidden = view.status === 'paused' || ended;
 
     startClockSync();
+    if (previous?.session_id !== sessionId && $('debrief-section')) $('debrief-section').hidden = true;
     if (ended && view.debrief_ready) {
-      loadRecap();
+      return loadRecap();
     } else if ($('debrief-section')) {
       $('debrief-section').hidden = true;
     }
   }
 
   async function runStream(intent, startedAtMs = Date.now()) {
-    if (!sessionId) return;
+    const sid = sessionId;
+    if (!sid) return;
     setBusyState(true, '面试官正在开口...');
     setStatusNotice('面试官正在整理开场白，马上开始…');
     if (intent === 'first' && (!currentView?.turns?.length)) {
       showOpeningTransition(2, startedAtMs);
     }
     try {
-      const resp = await fetch(`/api/career-user/comprehensive-interviews/${sessionId}/stream?mode=user`, {
+      const resp = await fetch(`/api/career-user/comprehensive-interviews/${sid}/stream?mode=user`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify({ event_id: crypto.randomUUID(), intent, mode: 'user' }),
@@ -427,7 +434,7 @@
             if (line.startsWith('event:')) evName = line.slice(6).trim();
             else if (line.startsWith('data:')) dataRaw += line.slice(5).trim();
           }
-          if (!dataRaw) continue;
+          if (!dataRaw || sid !== sessionId) continue;
           const payload = JSON.parse(dataRaw);
           if (evName === 'token') {
             partial = payload.text || (partial + (payload.delta || ''));
@@ -442,10 +449,12 @@
         }
       }
     } catch (err) {
-      setStatusNotice(err.message, true);
+      if (sid === sessionId) setStatusNotice(err.message, true);
     } finally {
-      stopTransitionTimer();
-      setBusyState(false);
+      if (sid === sessionId) {
+        stopTransitionTimer();
+        setBusyState(false);
+      }
     }
   }
 
@@ -455,6 +464,9 @@
       if (mode() !== 'user') setStatusNotice('请先切换到个人 user 模式后再开始模拟面试哦。', true);
       return;
     }
+    const selection = ++sessionSelection;
+    const taskId = window.OfferPilotWorkbench?.enabled ? window.OfferPilotAgent?.snapshot()?.id : null;
+    window.OfferPilotWorkbench?.followTaskInterview?.(taskId);
     const startedAtMs = Date.now();
     setBusyState(true, '正在进场...');
     setStatusNotice('正在结合你的简历与项目准备这场面试…');
@@ -462,6 +474,7 @@
     try {
       const kIds = [...document.querySelectorAll('input[name="ci-knowledge"]:checked')].map((el) => el.value);
       const body = {
+        ...(taskId ? { workbench_task_id: taskId } : {}),
         role_family: $('role-family').value,
         round: $('round').value,
         duration_minutes: Number($('duration').value),
@@ -473,9 +486,11 @@
         cold_start_mode: $('cold-start').value,
       };
       const res = await api('POST', '/comprehensive-interviews', body);
+      if (selection !== sessionSelection) return;
       renderView(res.view);
       await runStream('first', startedAtMs);
     } catch (err) {
+      if (selection !== sessionSelection) return;
       stopTransitionTimer();
       if ($('setup')) $('setup').hidden = false;
       if ($('stage')) $('stage').hidden = true;
@@ -486,7 +501,8 @@
   }
 
   async function submitTurn(commandOverride = null) {
-    if (busy || !sessionId) return;
+    const sid = sessionId;
+    if (busy || !sid) return;
     const ansInput = $('answer');
     const codeInput = $('code-box');
     let text = ansInput ? ansInput.value.trim() : '';
@@ -511,12 +527,13 @@
     setStatusNotice(thinkingMsg);
     appendOptimisticTurn(text, commandOverride, thinkingMsg);
     try {
-      const res = await api('POST', `/comprehensive-interviews/${sessionId}/turns`, {
+      const res = await api('POST', `/comprehensive-interviews/${sid}/turns`, {
         event_id: crypto.randomUUID(),
         text,
         command: commandOverride,
         input_channel: 'text',
       });
+      if (sid !== sessionId) return;
       if (!commandOverride || commandOverride === 'clarify_case') {
         if (ansInput) ansInput.value = '';
         if (codeInput) codeInput.value = '';
@@ -524,35 +541,41 @@
       renderView(res.view);
       setStatusNotice('');
     } catch (err) {
+      if (sid !== sessionId) return;
       renderView(currentView);
       setStatusNotice(err.message, true);
     } finally {
-      setBusyState(false);
+      if (sid === sessionId) setBusyState(false);
     }
   }
 
   async function finishInterview(early = false) {
-    if (busy || !sessionId) return;
+    const sid = sessionId;
+    if (busy || !sid) return;
     const label = '正在翻看整场对话，整理你的复盘建议…';
     setBusyState(true, '正在整理复盘...');
     setStatusNotice(label);
     appendOptimisticTurn('', early ? 'early_terminate' : 'finish', label);
     try {
-      const res = await api('POST', `/comprehensive-interviews/${sessionId}/finish`, { early });
+      const res = await api('POST', `/comprehensive-interviews/${sid}/finish`, { early });
+      if (sid !== sessionId) return;
       renderView(res.view);
       setStatusNotice('复盘整理好了，往下拉就能看！');
     } catch (err) {
+      if (sid !== sessionId) return;
       renderView(currentView);
       setStatusNotice(err.message, true);
     } finally {
-      setBusyState(false);
+      if (sid === sessionId) setBusyState(false);
     }
   }
 
   async function loadRecap() {
-    if (!sessionId) return;
+    const sid = sessionId;
+    if (!sid) return;
     try {
-      const data = await api('GET', `/comprehensive-interviews/${sessionId}/recap`);
+      const data = await api('GET', `/comprehensive-interviews/${sid}/recap`);
+      if (sid !== sessionId) return;
       const debrief = data.recap;
       const box = $('debrief-section');
       if (!box || !debrief) return;
@@ -595,13 +618,14 @@
         drillSel.replaceChildren(...qIds.map((qid, i) => new Option(`第 ${i + 1} 个待打磨问题 (${qid})`, qid)));
       }
     } catch (err) {
-      setStatusNotice(err.message, true);
+      if (sid === sessionId) setStatusNotice(err.message, true);
     }
   }
 
   async function submitDrill(event) {
     event.preventDefault();
-    if (busy || !sessionId) return;
+    const sid = sessionId;
+    if (busy || !sid) return;
     const answer = $('drill-answer').value.trim();
     if (!answer) {
       setStatusNotice('先试着重新讲一遍，再点提交看看反馈。', true);
@@ -611,11 +635,12 @@
     setStatusNotice('正在对照你刚才的回答看看哪里讲透了…');
     try {
       const qid = $('drill-question').value;
-      const res = await api('POST', `/comprehensive-interviews/${sessionId}/drill`, {
+      const res = await api('POST', `/comprehensive-interviews/${sid}/drill`, {
         event_id: crypto.randomUUID(),
         question_id: qid,
         answer,
       });
+      if (sid !== sessionId) return;
       const fb = res.feedback;
       currentDrillAttempt = fb.attempt;
       const out = $('drill-result');
@@ -629,18 +654,43 @@
       );
       setStatusNotice('');
     } catch (err) {
-      setStatusNotice(err.message, true);
+      if (sid === sessionId) setStatusNotice(err.message, true);
     } finally {
-      setBusyState(false);
+      if (sid === sessionId) setBusyState(false);
     }
   }
 
-  async function openSession(sid) {
-    if (!sid || mode() !== 'user') return;
+  function clearSessionView(loading = false) {
+    stopTransitionTimer();
+    clearInterval(tickTimer);
+    currentView = null;
+    sessionId = '';
+    $('setup').hidden = loading;
+    for (const id of ['stage', 'debrief-section', 'timer-badge', 'drill-result']) $(id).hidden = true;
+    for (const id of ['answer', 'code-box', 'drill-answer']) $(id).value = '';
+    $('status-badge').textContent = loading ? '正在打开面试…' : '准备开始';
+    setBusyState(false);
+    setStatusNotice('');
+  }
+
+  async function openSession(sid, { showRecap = false } = {}) {
+    if (mode() !== 'user') return;
+    const selection = ++sessionSelection;
+    if (!sid || currentView?.session_id !== sid) clearSessionView(Boolean(sid));
+    if (!sid) {
+      $('setup-form').reset();
+      return;
+    }
     try {
       const res = await api('GET', `/comprehensive-interviews/${sid}`);
-      renderView(res.view);
+      if (selection !== sessionSelection) return;
+      await renderView(res.view);
+      if (showRecap && selection === sessionSelection && sid === sessionId && !$('debrief-section').hidden) {
+        $('debrief-section').scrollIntoView({ block: 'start' });
+      }
     } catch (err) {
+      if (selection !== sessionSelection) return;
+      if (!currentView) clearSessionView();
       safeSet(STORAGE_KEY, '');
       setStatusNotice(err.message, true);
     }
@@ -656,18 +706,9 @@
       window.open(`/api/career-user/comprehensive-interviews/${sessionId}/export?mode=user&format=markdown`, '_blank', 'noopener');
     });
     $('new-session')?.addEventListener('click', () => {
-      stopTransitionTimer();
-      clearInterval(tickTimer);
-      currentView = null;
-      sessionId = '';
+      ++sessionSelection;
+      clearSessionView();
       safeSet(STORAGE_KEY, '');
-      if ($('setup')) $('setup').hidden = false;
-      if ($('stage')) $('stage').hidden = true;
-      if ($('debrief-section')) $('debrief-section').hidden = true;
-      if ($('timer-badge')) $('timer-badge').hidden = true;
-      if ($('status-badge')) $('status-badge').textContent = '准备开始';
-      setBusyState(false);
-      setStatusNotice('');
       refreshSources();
     });
 
@@ -699,7 +740,10 @@
     }
 
     refreshSources();
-    if (sessionId && mode() === 'user') openSession(sessionId);
+    const route = history.state;
+    const taskInterview = window.OfferPilotWorkbench?.enabled && location.hash === '#workbench/interview'
+      && (route?.comprehensiveSessionId === null || Boolean(route?.comprehensiveSessionId));
+    if (sessionId && mode() === 'user' && !taskInterview) openSession(sessionId);
   }
 
   window.OfferPilotComprehensive = { openSession, refreshSources };

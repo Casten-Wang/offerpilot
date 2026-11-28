@@ -756,6 +756,9 @@ class ComprehensiveInterviewWorkflow:
         sid = request.session_id or ("ci_" + uuid.uuid4().hex[:16])
         if request.session_id is None:
             request = request.model_copy(update={"session_id": sid})
+        task_id = request.workbench_task_id
+        if task_id and self.records.get("wb_conversation", task_id).get("mode") != "user":
+            raise NotFoundError("Workbench task not found")
 
         async with self._lock_for(sid):
             config = self._config(sid)
@@ -768,6 +771,7 @@ class ComprehensiveInterviewWorkflow:
                 "data": {
                     "brief": brief.model_dump(),
                     "generation": self._generation(),
+                    "workbench_task_id": task_id,
                 },
                 "pending_event": None,
             }
@@ -785,6 +789,8 @@ class ComprehensiveInterviewWorkflow:
                     "created_at": brief.created_at,
                 },
             )
+            if task_id:
+                self.records.put("ci_task_session", task_id, {"session_id": sid}, replace=True)
             return await self.get(sid)
 
     async def get(self, session_id: str) -> dict[str, Any]:
@@ -1034,6 +1040,7 @@ class ComprehensiveInterviewWorkflow:
         incomplete = data.get("incomplete_stream")
         return {
             "session_id": brief.session_id,
+            "workbench_task_id": data.get("workbench_task_id"),
             "brief_id": brief.brief_id,
             "role_family": brief.role_family,
             "round": brief.round,

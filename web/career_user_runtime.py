@@ -397,6 +397,15 @@ def dispatch(method, path, query, payload=None):
         return {"ok": True, **upstream("POST", "/v1/career/resume-drafts", payload)}, 201
     if method == "POST" and re.fullmatch(rf"/resume-drafts/{ID}/save", suffix) and not query:
         return {"ok": True, **upstream("POST", "/v1/career" + suffix, payload)}, 201
+    if method == "POST" and re.fullmatch(rf"/resumes/{ID}/delete", suffix) and not query:
+        if set(payload) != {"confirmed"} or payload["confirmed"] is not True:
+            raise backend.ApiError("请确认删除这个简历版本")
+        try:
+            return upstream("POST", "/v1/career" + suffix, payload), 200
+        except backend.ApiError as error:
+            if error.status == 404:
+                raise backend.ApiError("这个简历版本已不存在，请刷新版本记录", 404) from None
+            raise
     if method == "GET" and (suffix == "/resumes" or re.fullmatch(rf"/resumes/{ID}", suffix)) and not query:
         return {"ok": True, **upstream("GET", "/v1/career" + suffix)}, 200
     if method == "POST" and suffix == "/interviews" and not query:
