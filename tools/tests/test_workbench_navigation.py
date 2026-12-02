@@ -11,6 +11,57 @@ SCRIPT = Path(__file__).resolve().parents[2] / "web/static/workbench.js"
 
 
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
+class WorkbenchBackNavigationTests(unittest.TestCase):
+    def test_internal_entries_survive_replace_and_direct_links_stay_in_the_workbench(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        routes = source[source.index("  function recordRoute("):source.index("  function recordTask(")]
+        harness = """
+const assert = require('node:assert/strict');
+const state = {mode:'user'};
+const openContext = () => ({id:'wb_current'});
+const back = {setAttribute() {}};
+const $ = () => back;
+const location = {hash:'#workbench/jobs'};
+const entries = [null];
+let index = 0;
+const history = {
+  get state() { return entries[index]; },
+  pushState(entry, _, hash) { entries.splice(++index, Infinity, entry); location.hash = hash; },
+  replaceState(entry, _, hash) { entries[index] = entry; location.hash = hash; },
+  back() { assert.ok(index > 0); location.hash = '#workbench/'+entries[--index].workbench; }
+};
+const navigate = (name, options) => recordRoute(name, options, options.replace);
+""" + routes + """
+recordRoute('jobs', {}, true);
+assert.equal(back.hidden, false);
+goBack();
+assert.equal(index, 0);
+assert.equal(history.state.workbench, 'start');
+assert.equal(back.hidden, true);
+recordRoute('jobs', {jobsEntry:'jd'});
+recordRoute('jobs', {jobsEntry:'jd'});
+assert.equal(index, 1);
+recordRoute('jobs', {jobsTab:'collect'});
+recordRoute('jobs', {...history.state, restoring:true}, true);
+assert.equal(history.state.canGoBack, true);
+recordRoute('task-history');
+goBack();
+assert.equal(history.state.jobsTab, 'collect');
+goBack();
+assert.equal(history.state.jobsEntry, 'jd');
+assert.equal(history.state.taskId, 'wb_current');
+state.mode = 'demo';
+recordRoute('settings');
+goBack();
+assert.equal(history.state.workbench, 'start');
+assert.equal(history.state.mode, 'demo');
+"""
+        result = subprocess.run([shutil.which("node"), "-e", harness],
+                                capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
 class WorkbenchInterviewNavigationTests(unittest.TestCase):
     def open_interview(self, options):
         source = SCRIPT.read_text(encoding="utf-8")

@@ -1063,9 +1063,17 @@ function renderInterviewHub() {
         el('span', { className: 'sg-card-enter', text: '进入' })
       ])
     ]);
-    node.addEventListener('click', () => showInterviewModule(card.id));
+    node.addEventListener('click', () => visitInterviewModule(card.id));
     dom.interviewHub.append(node);
   });
+}
+
+function visitInterviewModule(module) {
+  if (window.OfferPilotWorkbench?.enabled) {
+    window.OfferPilotWorkbench.navigate('interview', {ivMode: 'tools', ivModule: module});
+  } else {
+    showInterviewModule(module);
+  }
 }
 
 function showInterviewModule(module) {
@@ -8704,7 +8712,10 @@ function bindInterviewChat() {
     });
   }
   document.querySelectorAll('[data-interview-back]').forEach((button) => {
-    button.addEventListener('click', () => showInterviewModule(null));
+    button.addEventListener('click', () => {
+      if (window.OfferPilotWorkbench?.enabled) window.OfferPilotWorkbench.goBack();
+      else showInterviewModule(null);
+    });
   });
   if (dom.chatAnswer) {
     dom.chatAnswer.addEventListener('input', syncChatPrimary);
@@ -9921,7 +9932,7 @@ function bindEvents() {
         text: '去题库补充题目',
         attrs: { type: 'button' }
       });
-      toLibrary.addEventListener('click', () => showInterviewModule('library'));
+      toLibrary.addEventListener('click', () => visitInterviewModule('library'));
       next.append(toLibrary);
       dom.worksheetResult.append(next);
     }

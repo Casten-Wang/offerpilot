@@ -54,6 +54,15 @@
     briefcase:['M4 8h16v11H4z','M9 8V5h6v3','M4 13h16'],
     grid:['M4 4h6v6H4z','M14 4h6v6h-6z','M4 14h6v6H4z','M14 14h6v6h-6z'],
     gear:['M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z','M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z'],
+    back:['M20 12H4','M11 5l-7 7 7 7'],
+    forward:['M4 12h16','M13 5l7 7-7 7'],
+    home:['M3 11l9-8 9 8','M5 10v10h14V10','M10 20v-6h4v6'],
+    edit:['M4 20l4-1 12-12-3-3L5 16z','M14 7l3 3'],
+    save:['M4 4h13l3 3v13H4z','M8 4v6h8V4','M8 20v-6h8v6'],
+    trash:['M3 6h18','M9 6V3h6v3','M6 6l1 15h10l1-15','M10 10v7','M14 10v7'],
+    refresh:['M20 10a8 8 0 1 0 0 5','M20 4v6h-6'],
+    send:['M12 20V4','M5 11l7-7 7 7'],
+    stop:['M6 6h12v12H6z'],
     plus:['M12 5v14','M5 12h14'],
     history:['M3 12a9 9 0 1 0 3-6.7','M3 4v4h4','M12 7v5l3 2'],
     paperclip:['M20 11l-8.5 8.5a5 5 0 0 1-7-7L13 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L14 7'],
@@ -150,7 +159,7 @@
 
   async function guard(action,control,waitText='') {
     if(control?.disabled)return;
-    const prevText=control?control.textContent:'';
+    const previousContent=control&&waitText?[...control.childNodes]:null;
     if(control){
       control.disabled=true;control.setAttribute('aria-busy','true');
       if(waitText)control.textContent='处理中…';
@@ -160,7 +169,7 @@
     try{return await action();}catch(error){failed=true;notice(error.message);}finally{
       if(control){
         control.disabled=false;control.removeAttribute('aria-busy');
-        if(waitText&&prevText)control.textContent=prevText;
+        if(previousContent)control.replaceChildren(...previousContent);
       }
       if(waitText&&!failed&&$('notice').textContent===waitText)notice('');
     }
@@ -190,13 +199,32 @@
   function openContext() {return window.OfferPilotAgent?.snapshot();}
   function recordRoute(name,options={},replace=false){
     const taskId=options.restoring&&Object.hasOwn(options,'taskId')?options.taskId:openContext()?.id ?? null;
+    const previous=history.state;
+    const internal=Boolean(previous?.mode===state.mode && location.hash==='#workbench/'+previous.workbench);
     const entry={workbench:name,mode:state.mode,taskId,
-      legacy:Boolean(options.legacy),jobsTab:options.jobsTab || '',ivMode:options.ivMode || '',anchor:options.anchor || '',
+      canGoBack:internal&&Boolean(previous.canGoBack),
+      legacy:Boolean(options.legacy),jobsTab:options.jobsTab || '',jobsEntry:options.jobsEntry || '',
+      ivMode:options.ivMode || '',ivModule:options.ivModule || '',draftTab:options.draftTab || '',
+      assistantPanel:options.assistantPanel || '',anchor:options.anchor || '',
       resultId:options.resultId || '',greetingId:options.greetingId || '',
       comprehensiveSessionId:options.comprehensiveSessionId===null?null:options.comprehensiveSessionId || '',showRecap:Boolean(options.showRecap)};
     const hash='#workbench/'+name;
     if(replace)history.replaceState(entry,'',hash);
-    else if(JSON.stringify(history.state)!==JSON.stringify(entry)||location.hash!==hash)history.pushState(entry,'',hash);
+    else if(JSON.stringify(previous)!==JSON.stringify(entry)||location.hash!==hash){
+      entry.canGoBack=internal;
+      history.pushState(entry,'',hash);
+    }
+    const back=$('back');
+    back.hidden=name==='start'&&!entry.canGoBack;
+    back.disabled=false;
+    back.title=entry.canGoBack?'返回上一页':'返回工作台首页';
+    back.setAttribute('aria-label',back.title);
+  }
+  function goBack(){
+    if(history.state?.mode===state.mode&&history.state.canGoBack){
+      $('back').disabled=true;
+      history.back();
+    }else navigate('start',{replace:true,focus:true});
   }
   function recordTask(replace=false){
     const entry=history.state;
@@ -237,7 +265,7 @@
         interview=window.OfferPilotComprehensive?.openSession(sid || null,{showRecap});
       }
     }
-    navigate(name,{...route,restoring:true});
+    navigate(name,{...route,restoring:true,focus:!initial});
     await interview;
     if(ticket!==routeEpoch)return;
     if(name==='business'){
@@ -260,7 +288,7 @@
   function setToggleLabel(open){
     const b=$('assistant-toggle'),text=open?'收起任务对话':'展开任务对话';
     let label=b.querySelector('.wb-label');if(!label){label=node('span',undefined,'wb-label');[...b.childNodes].forEach(n=>{if(n.nodeType===3)n.remove();});b.append(label);}
-    label.textContent=text;
+    label.textContent=text;b.title=text;b.setAttribute('aria-label',text);
   }
   function setAssistantOpen(open, mobileShow=false) {
     const isMobile=window.matchMedia('(max-width: 960px)').matches;
@@ -322,7 +350,7 @@
     if(name==='collect'&&!options.legacy){options={...options,jobsTab:'collect'};name='jobs';}
     const cap=capability(name), baseView=cap?.view || VIEW_ALIASES[name] || name;
     const view=baseView==='jobs'&&!options.legacy?'jobs-inplace':baseView;
-    if(view!=='jobs-inplace'){toggleJobEntry('');restoreBorrowed();}
+    if(view!=='jobs-inplace'){setJobEntry('');restoreBorrowed();}
     if((name!=='queue'||options.restoring)&&state.queueDeliveryOpen&&!state.queueDeliveryBusy&&dom.queueDeliveryPanel?.parentElement===$('review-host'))closeDeliveryModal();
     if(name!=='mail'&&state.hrReplyModalOpen&&!state.hrReplyBusy&&dom.hrReplyConfirmPanel?.parentElement?.id==='wb-hr-confirm-host')closeHrReplyModal();
     if(name!=='mail')restoreHrReplyPanel();
@@ -334,10 +362,15 @@
     document.getElementById('wa-results').hidden=view!=='artifact';
     placeMaterial(view!=='experience'&&view!=='artifact');
     $('context').hidden=!((name==='interview'&&contextOpen)||(name==='application'&&(contextOpen||!openContext()?.job_id)));
-    if(view==='jobs-inplace'){$('jobs').hidden=false;selectJobsTab(options.jobsTab || 'pool');renderJobPicker();if(name==='job_import'&&$('jobs-entry').dataset.kind!=='json')toggleJobEntry('json');}
+    if(view==='jobs-inplace'){
+      $('jobs').hidden=false;
+      selectJobsTab(options.jobsTab || 'pool');
+      setJobEntry(options.jobsEntry || (name==='job_import'?'json':''),!options.restoring);
+      renderJobPicker();
+    }
     else if(name==='queue'){$('review').hidden=false;renderReviewGate();}
     else if(view==='experience'){$('material').hidden=false;window.OfferPilotAgent?.material();}
-    else if(view==='application'){$('application').hidden=false;renderDraft();}
+    else if(view==='application'){$('application').hidden=false;draftTab=options.draftTab || 'resume';renderDraft();}
     else if(mainSections.includes(view))$(view).hidden=false;
     $('breadcrumb').textContent=name==='start'?'':cap?.label || ({'task-history':'任务记录',tools:'全部功能',collect:'采集岗位',jobs:'寻找岗位',queue:'复核申请',mail:'HR 消息',profile:'我的资料',resume:'定制简历',interview:'模拟面试',push:'信息推送预览',data:'数据与设置',artifact:'草稿与结果',business:'处理结果',home:'工作总览'}[name] || name);
     if(STEP_FOR[name]&&openContext()?.messages?.length)$('breadcrumb').textContent=window.OfferPilotAgent.taskTitle(openContext());
@@ -349,7 +382,7 @@
     if(dom.filterBar)dom.filterBar.hidden=true;
     if(view==='interview'){
       if(['worksheet','debrief','library'].includes(name))setInterviewMode('tools',name);
-      else if(options.ivMode==='project'||options.ivMode==='tools')setInterviewMode(options.ivMode);
+      else if(options.ivMode==='project'||options.ivMode==='tools')setInterviewMode(options.ivMode,options.ivModule);
       else setInterviewMode('ci');
       document.body.dataset.wbInterview=options.ivMode==='project'?'project':'legacy';
     }
@@ -368,10 +401,11 @@
     if(name==='task-history')window.OfferPilotAgent?.loadHistoryLabels();
     $('main').scrollTop=0;
     const openCopilot=['jobs','application','experience','artifact','business','queue'].includes(name)||['application','experience','artifact','business','jobs-inplace'].includes(view);
-    setAssistantOpen(openCopilot,false);
+    if(options.assistantPanel)setAssistantOpen(options.assistantPanel==='open',options.assistantPanel==='open');
+    else setAssistantOpen(openCopilot,false);
     const anchor=view==='jobs-inplace'?null:(options.anchor || cap?.anchor);
     if(anchor)requestAnimationFrame(()=>reveal(anchor));
-    recordRoute(routeName,options,Boolean(options.restoring));
+    recordRoute(routeName,options,Boolean(options.restoring||options.replace));
     if(options.focus)$('main').focus({preventScroll:true});
     syncInterviewFocus();
   }
@@ -416,13 +450,16 @@
     const id=document.getElementById('wa-artifact')?.value;
     const kind=openContext()?.artifacts?.find(a=>a.id===id)?.kind;
     if(id==='material'){navigate('artifact');return;}
-    if(current!=='application')navigate('application');
-    if(kind)draftTab=kind;
-    renderDraft();
+    selectDraft(kind || 'resume');
   }
   function showSources() {
-    if(current!=='application')navigate('application');
-    draftTab='sources';renderDraft();
+    selectDraft('sources');
+  }
+  function selectDraft(tab){
+    if(current!=='application'){navigate('application',{draftTab:tab});return;}
+    draftTab=tab;renderDraft();
+    const entry=history.state;
+    if((entry?.draftTab || 'resume')!==draftTab)recordRoute('application',{...entry,draftTab});
   }
 
   // ---- W06 HR 消息与日程（就地）----
@@ -476,7 +513,7 @@
       ?`本次生成未通过事实核验；${has?'原有草稿已保留':'目前没有可复核的新草稿'}。请先按任务对话中的反馈修正并重新核验。`
       :has?'草稿已生成。选中一段文字可以针对它提修改；修改由助手完成并保留事实来源。'
       :hasHistory?'已有草稿属于其他岗位或经历，请为当前选择重新生成简历与招呼语。':'选择目标岗位和已确认经历，助手会准备简历与招呼语草稿。';
-    $('prepare').textContent=checkFailed?'等待事实核验通过':has?'重新生成草稿':'准备简历与招呼语';
+    $('prepare').querySelector('span').textContent=checkFailed?'等待事实核验通过':has?'重新生成草稿':'准备简历与招呼语';
     $('prepare').disabled=Boolean(checkFailed);
     $('prepare').classList.toggle('button-quiet',has||Boolean(checkFailed));
     if(!has){
@@ -516,7 +553,7 @@
     const job=jobById(snap.job_id);
     $('draft-review').disabled=!greeting||Boolean(checkFailed);
     $('draft-review').classList.toggle('button-quiet',!greeting||Boolean(checkFailed));
-    $('draft-review').textContent=checkFailed?'等待事实核验通过':'核对完成，去复核申请 →';
+    $('draft-review').querySelector('span').textContent=checkFailed?'等待事实核验通过':'核对完成，去复核申请';
     $('draft-summary').textContent=checkFailed?'最近一次生成未通过事实核验，请先在任务对话中修正，再继续保存或复核。':greeting?(job?.offerpilot_id?'核对后同步为发送文案，再进入复核。':'这个岗位没有关联平台记录，复核时可复制文案人工申请。'):'生成招呼语后可以进入复核申请。';
     $('draft-revise').hidden=true;
   }
@@ -703,6 +740,7 @@
       b.addEventListener('click',()=>guard(item.open,b));li.append(b);
       if(item.id){
         const remove=node('button','删除','button button-quiet button-small wb-task-delete');remove.type='button';
+        remove.prepend(icon('trash'));
         remove.setAttribute('aria-label',`删除任务会话 ${item.title}`);
         remove.addEventListener('click',()=>{
           if(!window.confirm(`删除任务会话「${item.title}」（编号 ${item.id.slice(-8)}）？\n这条会话的消息、过程记录和草稿将被删除。`))return;
@@ -724,6 +762,7 @@
     if(openContext()?.id!==id)return;
     await openCapability(snapStep());
     setAssistantOpen(true,true);
+    recordRoute(history.state.workbench,{...history.state,assistantPanel:'open'},true);
   }
 
   // ---- W01 开始任务 ----
@@ -789,13 +828,14 @@
     if(state.offerpilotConnected&&!state.offerpilotJobsLoaded)loadOfferPilotJobs();
     if(state.offerpilotConnected)maybeRunOfferPilotPreflight();
   }
-  function toggleJobEntry(kind){
-    const host=$('jobs-entry'),key=host.dataset.kind===kind&&!host.hidden?'':kind;
+  function setJobEntry(key,focus=false){
+    const host=$('jobs-entry');
+    if((host.dataset.kind || '')===key)return;
     restoreBorrowed(['jd-form','jd-result','import-form','import-result']);
     host.hidden=!key;host.dataset.kind=key;
     $('jobs-paste').setAttribute('aria-expanded',String(key==='jd'));$('jobs-json').setAttribute('aria-expanded',String(key==='json'));
-    if(key==='jd'){const form=borrow('jd-form',host);borrow('jd-result',host);form?.querySelector('textarea')?.focus();}
-    if(key==='json'){const form=borrow('import-form',host);borrow('import-result',host);form?.querySelector('textarea')?.focus();}
+    if(key==='jd'){const form=borrow('jd-form',host);borrow('jd-result',host);if(focus)form?.querySelector('textarea')?.focus();}
+    if(key==='json'){const form=borrow('import-form',host);borrow('import-result',host);if(focus)form?.querySelector('textarea')?.focus();}
   }
   function jobMatches(job){
     const kw=$('jobs-keyword').value.trim().toLowerCase(),city=$('jobs-city').value.trim().toLowerCase();
@@ -1010,20 +1050,32 @@
   document.body.classList.add('wb-enabled','wb-task-shell');$('shell').hidden=false;
   // 静态按钮前加图标（概念稿：任务栏、意图按钮、资料与连接区都带线性图标）。
   for(const [id,name] of [['new-task','plus'],['nav-profile','user'],['all-tools','grid'],['settings-button','gear'],['history-button','history'],
+    ['back','back'],['home-button','home'],['goal-start','forward'],['strip-edit','edit'],['jobs-continue','forward'],
+    ['prepare','docs'],['add-experience','paperclip'],['add-job','briefcase'],['detailed-experience','edit'],
+    ['draft-save','save'],['draft-review','shield'],['review-back','back'],['draft-revise-button','edit'],
+    ['model-settings','sliders'],['connect-github','code'],['connect-platform','search'],
+    ['knowledge-refresh','refresh'],['knowledge-search','search'],['note-collect','bookmark'],['note-subscribe','bell'],
+    ['note-check','shield'],['note-refresh','refresh'],['refresh','refresh'],
     ['goal-material','paperclip'],['goal-paste-job','clipboard'],['side-add','plus'],['side-manage','sliders'],['jobs-paste','clipboard'],['jobs-json','upload']]){
     const el=$(id);if(el&&!el.querySelector('svg'))el.prepend(icon(name));
   }
   document.querySelectorAll('[data-wb-intent]').forEach(b=>{if(!b.querySelector('svg'))b.prepend(icon({jobs:'search',application:'file',interview:'headset',notes:'bookmark'}[b.dataset.wbIntent],'wb-icon wb-icon-lg'));});
+  for(const [id,name] of [['wa-toggle-material','paperclip'],['wa-show-results','docs'],['wa-stop','stop'],['wa-send','send'],
+    ['cu-download','download'],['cu-download-pdf','download'],['cu-delete-version','trash']]){
+    document.getElementById(id)?.prepend(icon(name));
+  }
+  document.querySelectorAll('[data-interview-back]').forEach(b=>b.replaceChildren(icon('back'),'返回'));
   $('assistant-toggle').prepend(icon('chat'));
   // 原侧栏在任务外壳中隐藏；外观切换搬进「设置」，保留原按钮与事件。
   {const theme=document.querySelector('.sidebar .sidebar-block');if(theme){const section=node('section');section.append(node('h3','外观'),theme);$('settings').append(section);}}
-  window.OfferPilotWorkbench={enabled:true,navigate,open:openCapability,showArtifact,showSources,refresh,confirmed,reviewGreeting,onMutation,recordTask,followTaskInterview,taskStatus,placeMaterial,
+  window.OfferPilotWorkbench={enabled:true,navigate,goBack,open:openCapability,showArtifact,showSources,refresh,confirmed,reviewGreeting,onMutation,recordTask,followTaskInterview,taskStatus,placeMaterial,
     projectInterview:()=>{document.body.dataset.wbInterview='project';$('context').hidden=true;$('breadcrumb').textContent='项目与版本面试';setInterviewMode('project');
       if(current==='interview')recordRoute('interview',{...history.state,ivMode:'project'},true);},
     careerNotice:text=>{if(['resume','github','experience_details','interview'].includes(current))notice(text);},
     deliveryPreview:ids=>request('delivery-preview',{ids}),
     deliveryHost,deliveryGateOpen,deliveryOpened,deliveryClosed:()=>renderReviewGate(),hrReplyHost};
 
+  $('back').addEventListener('click',goBack);
   $('home-button').addEventListener('click',()=>navigate('start', {focus:true}));$('all-tools').addEventListener('click',()=>navigate('tools', {focus:true}));
   $('settings-button').addEventListener('click',()=>navigate('settings', {focus:true}));$('tool-filter').addEventListener('input',renderTools);
   $('nav-profile').addEventListener('click',()=>guard(()=>openCapability('profile')));
@@ -1032,16 +1084,20 @@
   $('goal-form').addEventListener('submit',event=>{event.preventDefault();guard(submitGoal,$('goal-start'));});
   $('goal-input').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();$('goal-form').requestSubmit();}});
   $('goal-material').addEventListener('click',()=>guard(()=>openCapability('experience')));
-  $('goal-paste-job').addEventListener('click',()=>{navigate('jobs');if($('jobs-entry').hidden)toggleJobEntry('jd');});
+  $('goal-paste-job').addEventListener('click',()=>navigate('jobs',{jobsEntry:'jd'}));
   document.querySelectorAll('[data-wb-intent]').forEach(b=>b.addEventListener('click',()=>guard(()=>startTask(b.dataset.wbIntent),b)));
   $('side-add').addEventListener('click',()=>guard(()=>openCapability('experience')));
   $('side-manage').addEventListener('click',()=>navigate('settings',{focus:true}));
   $('strip-edit').addEventListener('click',()=>{const target=current==='interview'?'interview':'application';contextOpen=!(current===target&&contextOpen);navigate(target);if(contextOpen)requestAnimationFrame(()=>$('context-job').focus());});
-  $('jobs-tab-pool').addEventListener('click',()=>selectJobsTab('pool'));$('jobs-tab-collect').addEventListener('click',()=>selectJobsTab('collect'));
+  for(const tab of ['pool','collect'])$('jobs-tab-'+tab).addEventListener('click',()=>{
+    if($('jobs-tab-'+tab).getAttribute('aria-selected')!=='true')navigate('jobs',{jobsTab:tab==='pool'?'':tab});
+  });
   for(const id of ['jobs-keyword','jobs-city'])$(id).addEventListener('input',renderJobPicker);
-  $('jobs-paste').addEventListener('click',()=>toggleJobEntry('jd'));$('jobs-json').addEventListener('click',()=>toggleJobEntry('json'));
+  for(const [id,kind] of [['jobs-paste','jd'],['jobs-json','json']])$(id).addEventListener('click',()=>{
+    navigate('jobs',{jobsEntry:$('jobs-entry').dataset.kind===kind?'':kind});
+  });
   $('jobs-continue').addEventListener('click',()=>guard(continueWithJob,$('jobs-continue')));
-  document.querySelectorAll('[data-wb-draft]').forEach(b=>b.addEventListener('click',()=>{draftTab=b.dataset.wbDraft;renderDraft();}));
+  document.querySelectorAll('[data-wb-draft]').forEach(b=>b.addEventListener('click',()=>selectDraft(b.dataset.wbDraft)));
   document.addEventListener('selectionchange',onDraftSelection);
   $('draft-revise-button').addEventListener('click',reviseSelection);
   $('draft-save').addEventListener('click',()=>guard(async()=>{
@@ -1060,13 +1116,15 @@
   $('assistant-toggle').addEventListener('click',()=>{
     const show=$('assistant-toggle').getAttribute('aria-expanded')!=='true';
     setAssistantOpen(show,show);
+    if(history.state?.workbench)recordRoute(history.state.workbench,{...history.state,assistantPanel:show?'open':'closed'},true);
     if(show&&!window.OfferPilotAgent?.hasSemanticFailure())document.getElementById('wa-input').focus();
   });
   document.querySelectorAll('[data-iv-tab]').forEach(btn=>btn.addEventListener('click',()=>{
     const tab=btn.dataset.ivTab || 'ci';
-    setInterviewMode(tab,tab==='tools'?null:null);
-    document.body.dataset.wbInterview=tab==='project'?'project':'legacy';
-    if(current==='interview')recordRoute('interview',{...history.state,ivMode:tab},true);
+    if(btn.getAttribute('aria-current')==='page')return;
+    navigate('interview',{ivMode:tab,...(current==='interview'?{
+      comprehensiveSessionId:history.state?.comprehensiveSessionId,showRecap:history.state?.showRecap
+    }:{})});
   }));
   document.querySelectorAll('[data-resume-tab]').forEach(btn=>btn.addEventListener('click',()=>{
     const tab=btn.dataset.resumeTab || 'craft';

@@ -1400,6 +1400,10 @@ body.wb-task-shell .wb-shell {
 }
 
 .wb-title-home {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
   padding: 0;
   border: 0;
   background: transparent;
@@ -1407,6 +1411,10 @@ body.wb-task-shell .wb-shell {
   font-size: 16px;
   font-weight: var(--wa-semibold, 600);
   cursor: pointer;
+}
+
+#wb-back {
+  flex: none;
 }
 
 .wb-shell #wb-breadcrumb {
@@ -2283,6 +2291,18 @@ body.wb-task-shell.offer-ui:not(#wa-theme-off) :is(#view-collect, #view-jobs, #v
 }
 
 @media (max-width: 640px) {
+  #wb-home-button,
+  #wb-assistant-toggle {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+    font-size: 0;
+  }
+  #wb-assistant-toggle .wb-label {
+    display: none;
+  }
   .wb-tasknav-foot .wb-foot-link {
     font-size: 0;
     padding: 6px 8px;
@@ -2366,6 +2386,10 @@ body.offer-ui:not(#wa-theme-off) .wb-shell .wb-segment-tab[aria-selected="true"]
     grid-template-columns: minmax(320px, 1fr) minmax(360px, 1fr);
     grid-template-rows: minmax(0, 1fr);
     overflow: hidden;
+  }
+  .wb-shell:not(.wb-show-assistant) .wb-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
   }
   .wb-layout > .wb-main {
     order: 0;

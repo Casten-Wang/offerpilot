@@ -97,7 +97,7 @@
             </nav>
             <div class="wb-stage">
             <header class="wb-toolbar">
-              <div class="wb-title-row"><button type="button" id="wb-home-button" class="wb-title-home">工作台</button><span id="wb-breadcrumb" aria-live="polite"></span><span id="wb-task-state" class="wb-task-state" hidden></span></div>
+              <div class="wb-title-row"><button type="button" id="wb-back" class="button button-quiet button-small" hidden>返回</button><button type="button" id="wb-home-button" class="wb-title-home" title="工作台首页" aria-label="工作台首页">工作台</button><span id="wb-breadcrumb" aria-live="polite"></span><span id="wb-task-state" class="wb-task-state" hidden></span></div>
               <div class="wb-toolbar-actions"><button type="button" id="wb-history-button" class="button button-quiet">任务记录</button><button type="button" id="wb-assistant-toggle" class="button button-quiet" aria-expanded="false">展开任务对话</button></div>
             </header>
             <section id="wb-taskbar" class="wb-taskbar" aria-label="当前任务" hidden>
@@ -124,7 +124,7 @@
                       <div class="wb-goal-actions">
                         <button type="button" id="wb-goal-material" class="button button-quiet">简历或项目资料</button>
                         <button type="button" id="wb-goal-paste-job" class="button button-quiet">粘贴岗位</button>
-                        <button type="submit" id="wb-goal-start" class="button wb-goal-submit">开始任务 →</button>
+                        <button type="submit" id="wb-goal-start" class="button wb-goal-submit">开始任务</button>
                       </div>
                     </form>
                     <div class="wb-intents" role="group" aria-label="任务类型">
@@ -174,7 +174,7 @@
                   <div id="wb-jobs-collect" class="wb-inline-host" role="tabpanel" aria-labelledby="wb-jobs-tab-collect" hidden></div>
                   <footer class="wb-step-foot">
                     <span class="wb-sub">选择岗位不会开始投递</span>
-                    <button type="button" id="wb-jobs-continue" class="button" disabled>用此岗位准备材料 →</button>
+                    <button type="button" id="wb-jobs-continue" class="button" disabled>用此岗位准备材料</button>
                   </footer>
                 </section>
                 <section id="wb-home" aria-labelledby="wb-home-title" hidden>
@@ -186,7 +186,7 @@
                   <p id="wb-setup-hint" class="wb-setup-hint" hidden></p>
                 </section>
                 <section id="wb-tools" aria-labelledby="wb-tools-title" hidden><h2 id="wb-tools-title">全部功能</h2><label for="wb-tool-filter">查找功能</label><input id="wb-tool-filter" type="search" placeholder="例如：导入、面经、简历"><div id="wb-tool-list"></div></section>
-                <section id="wb-application" aria-labelledby="wb-application-title" hidden><h2 id="wb-application-title">准备申请材料</h2><p id="wb-application-lede">选择目标岗位和已确认经历，助手会准备简历与招呼语草稿。</p><div id="wb-context" class="wb-context"><label>目标岗位<select id="wb-context-job"><option value="">选择岗位</option></select></label><label>经历材料<select id="wb-context-material"><option value="">选择已确认经历</option></select></label><label>简历版本<select id="wb-context-version"><option value="">暂不选择</option></select></label><label>面试会话<select id="wb-context-interview"><option value="">暂不选择</option></select></label></div><div class="wb-actions"><button id="wb-prepare" type="button" class="button">准备简历与招呼语</button><button id="wb-add-experience" type="button" class="button button-quiet">补充经历</button><button id="wb-add-job" type="button" class="button button-quiet">录入岗位</button></div>
+                <section id="wb-application" aria-labelledby="wb-application-title" hidden><h2 id="wb-application-title">准备申请材料</h2><p id="wb-application-lede">选择目标岗位和已确认经历，助手会准备简历与招呼语草稿。</p><div id="wb-context" class="wb-context"><label>目标岗位<select id="wb-context-job"><option value="">选择岗位</option></select></label><label>经历材料<select id="wb-context-material"><option value="">选择已确认经历</option></select></label><label>简历版本<select id="wb-context-version"><option value="">暂不选择</option></select></label><label>面试会话<select id="wb-context-interview"><option value="">暂不选择</option></select></label></div><div class="wb-actions"><button id="wb-prepare" type="button" class="button"><span>准备简历与招呼语</span></button><button id="wb-add-experience" type="button" class="button button-quiet">补充经历</button><button id="wb-add-job" type="button" class="button button-quiet">录入岗位</button></div>
                   <section id="wb-draft" class="wb-draft" aria-label="申请材料草稿" hidden>
                     <div class="wb-draft-head">
                       <div class="wb-tabs" role="tablist" aria-label="草稿类型">
@@ -204,7 +204,7 @@
                     <footer class="wb-step-foot">
                       <span id="wb-draft-summary" class="wb-sub">修改通过对话完成，会保留事实来源</span>
                       <button type="button" id="wb-draft-save" class="button button-quiet">保存为正式简历版本</button>
-                      <button type="button" id="wb-draft-review" class="button">核对完成，去复核申请 →</button>
+                      <button type="button" id="wb-draft-review" class="button"><span>核对完成，去复核申请</span></button>
                       <span class="wb-sub">尚未发送</span>
                     </footer>
                   </section>
@@ -507,7 +507,7 @@
                 <div id="wa-context" class="wa-context"></div>
                 <label for="wa-input" class="wa-input-label">发送给 OfferPilot</label>
                 <textarea id="wa-input" rows="2" maxlength="12000" placeholder="描述求职目标，或继续完善你的草稿…"></textarea>
-                <div class="wa-composer-actions"><button type="button" id="wa-toggle-material" class="button button-quiet button-small" aria-expanded="false" aria-controls="wa-material-form">＋ 材料</button><button type="button" id="wa-show-results" class="button button-quiet button-small">草稿与结果</button><span class="wa-key-hint">Shift + Enter 换行</span><button type="button" id="wa-stop" class="button button-quiet button-small" disabled hidden>停止</button><button type="submit" id="wa-send" class="button button-small" aria-label="发送消息">发送 ↑</button></div>
+                <div class="wa-composer-actions"><button type="button" id="wa-toggle-material" class="button button-quiet button-small" aria-expanded="false" aria-controls="wa-material-form">材料</button><button type="button" id="wa-show-results" class="button button-quiet button-small">草稿与结果</button><span class="wa-key-hint">Shift + Enter 换行</span><button type="button" id="wa-stop" class="button button-quiet button-small" disabled hidden>停止</button><button type="submit" id="wa-send" class="button button-small" aria-label="发送消息">发送</button></div>
               </form>
               <form id="wa-material-form" class="wa-material-form" hidden>
                 <h4>补充材料</h4>
