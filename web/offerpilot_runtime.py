@@ -276,6 +276,31 @@ def get_greetings(ids: Any) -> dict[str, Any]:
     return {"ok": True, "embedded": True, "read_only": True, "greetings": greetings}
 
 
+def get_job_error_details(ids: Any) -> dict[str, str]:
+    """Read sanitized last_error diagnostic summaries for selected jobs (read-only)."""
+    safe_ids = _clean_job_ids(ids, 100)
+    if not safe_ids:
+        return {}
+    try:
+        server = load_backend()
+        from offerpilot.db import query_jobs  # type: ignore
+
+        db = server.get_db(server.DATA_DIR / "offerpilot.db")
+        try:
+            rows, _total = query_jobs(db, deleted="active", job_ids=safe_ids)
+        finally:
+            db.close()
+    except Exception:
+        return {}
+    details: dict[str, str] = {}
+    for row in rows:
+        job_id = str(row.get("id") or "")
+        detail = " ".join(str(row.get("last_error") or "").split())[:240]
+        if job_id and detail:
+            details[job_id] = detail
+    return details
+
+
 def start_greet_task(ids: Any) -> dict[str, Any]:
     """Start a greet-only runtime task. It generates text and never sends."""
     safe_ids = _clean_job_ids(ids, 10)
@@ -352,6 +377,7 @@ def start_deliver_task(ids: Any) -> dict[str, Any]:
         add_history,
         get_active_platform_safety_lock,
         query_jobs,
+        update_job_last_error,
         update_job_status,
     )
     from offerpilot.web.tasks import TaskAlreadyRunningError  # type: ignore
@@ -377,10 +403,40 @@ def start_deliver_task(ids: Any) -> dict[str, Any]:
     ]
     if finished:
         raise ValueError("部分岗位已经投递，不能重复发送：" + "、".join(finished[:3]))
+    # 仅允许「发送前阶段失败（确认未点击提交）」的 error 岗位直接重新发送；
+    # 对「已下架」或「已提交但未确认（unverified）」的错误仍拒绝自动重发，避免重复打招呼。
+    safe_retryable_errors = {
+        "open_page_failed",
+        "browser_disconnected",
+        "job_page_network_error",
+        "job_page_loading",
+        "job_page_wrong_target",
+        "no_chat_button",
+        "chat_button_unavailable",
+        "boss_page_read_failed",
+        "no_chat_input",
+        "chat_navigation_timeout",
+        "startchat_redirect_unavailable",
+        "no_apply_button",
+        "job_not_in_search",
+        "login_required",
+        "captcha",
+        "rate_limit",
+        "blocked",
+        "stopped",
+    }
+    unverified_blocked = [
+        job_id
+        for job_id in safe_ids
+        if str(by_id[job_id].get("status") or "") == "error"
+        and str(by_id[job_id].get("last_error_code") or "") not in safe_retryable_errors
+    ]
+    if unverified_blocked:
+        raise ValueError("部分岗位上次发送结果未确认或已下架，请先到平台核实后再决定：" + "、".join(unverified_blocked[:3]))
     not_ready = [
         job_id
         for job_id in safe_ids
-        if str(by_id[job_id].get("status") or "") not in {"ready", "approved"}
+        if str(by_id[job_id].get("status") or "") not in {"ready", "approved", "error"}
     ]
     if not_ready:
         raise ValueError("部分岗位尚未准备好发送：" + "、".join(not_ready[:3]))
@@ -411,6 +467,7 @@ def start_deliver_task(ids: Any) -> dict[str, Any]:
         try:
             for job_id in safe_ids:
                 update_job_status(conn, job_id, "approved")
+                update_job_last_error(conn, job_id, "", "")
                 add_history(conn, job_id, "workbench_deliver", "工作台确认发送")
         finally:
             conn.close()

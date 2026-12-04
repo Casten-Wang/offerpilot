@@ -1,5 +1,7 @@
 """Sender module - Auto-send greetings with throttle control."""
 
+import random
+import re
 import time
 from offerpilot.employment import internship_rejection
 from contextlib import nullcontext
@@ -10,6 +12,7 @@ from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn
 
 from offerpilot.browser import (
+    check_chrome_connection,
     new_tab,
     close_tab,
     evaluate,
@@ -34,7 +37,10 @@ console = Console()
 CHAT_BUTTON_SELECTOR = (
     'a[redirect-url*="/web/geek/chat"], '
     'a[data-url*="/friend/add"], '
+    'a[href*="/web/geek/chat"], '
     'a.btn-startchat, '
+    'a[class*="startchat"], '
+    'button[class*="startchat"], '
     '[ka="job_detail_chat"], '
     '[ka^="go_chat"], '
     '[ka*="gochat"], '
@@ -55,34 +61,72 @@ JOB_CLOSED_MARKERS = (
 CHAT_BUTTON_SCRIPT_FOR_TESTS = """
 (() => {
     const expected = __EXPECTED_BOSS_JOB__;
+    const diagBase = () => ({
+        host: String(location.hostname || '').slice(0, 60),
+        pathname: String(location.pathname || '').slice(0, 120),
+        readyState: String(document.readyState || ''),
+        title: String(document.title || '').slice(0, 60),
+        viewport: [Number(innerWidth || 0), Number(innerHeight || 0)],
+    });
+    if (
+        String(document.documentURI || '').startsWith('chrome-error:') ||
+        document.querySelector('#main-frame-error')
+    ) {
+        return JSON.stringify({success: false, error: 'job_page_network_error', diag: diagBase()});
+    }
     if (!document.body || document.readyState === 'loading' || location.href === 'about:blank') {
-        return JSON.stringify({success: false, error: 'job_page_loading'});
+        return JSON.stringify({success: false, error: 'job_page_loading', diag: diagBase()});
     }
     const risk = JSON.parse(__BOSS_RISK_CHECK__).risk;
-    if (risk) return JSON.stringify({success: false, error: risk});
+    if (risk) return JSON.stringify({success: false, error: risk, diag: diagBase()});
     const text = document.body.innerText || '';
     const title = document.title || '';
     const closedMarkers = __CLOSED_MARKERS__;
     if (closedMarkers.some(marker => text.includes(marker) || title.includes(marker))) {
-        return JSON.stringify({success: false, error: 'job_page_unavailable'});
+        return JSON.stringify({success: false, error: 'job_page_unavailable', diag: diagBase()});
     }
     if (location.hostname.replace(/^www[.]/, '') !== expected.host ||
         location.pathname.replace(/[/]$/, '') !== expected.path) {
-        return JSON.stringify({success: false, error: 'job_page_wrong_target'});
+        return JSON.stringify({success: false, error: 'job_page_wrong_target', diag: diagBase()});
     }
     const selectors = [
         'a[redirect-url*="/web/geek/chat"]',
         'a[data-url*="/friend/add"]',
+        'a[href*="/web/geek/chat"]',
         'a.btn-startchat',
+        'a[class*="startchat"]',
+        'button[class*="startchat"]',
         '[ka="job_detail_chat"]',
         '[ka^="go_chat"]',
         '[ka*="gochat"]',
         '.op-btn-chat',
         '.btn-startchat-wrap'
     ];
-    const candidates = selectors.flatMap((selector, priority) =>
-        Array.from(document.querySelectorAll(selector)).map((el) => ({el, selector, priority}))
-    );
+    const seenEls = new Set();
+    const candidates = [];
+    selectors.forEach((selector, priority) => {
+        Array.from(document.querySelectorAll(selector)).forEach((el) => {
+            if (seenEls.has(el)) return;
+            seenEls.add(el);
+            candidates.push({el, selector, priority});
+        });
+    });
+    const describeElement = (el) => {
+        if (!el) return null;
+        return {
+            tagName: String(el.tagName || ''),
+            id: String(el.id || '').slice(0, 40),
+            className: String(el.className || '').slice(0, 80),
+            text: String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 40),
+        };
+    };
+    const isTightWrapper = (top, el) => {
+        if (!top || !top.contains(el)) return false;
+        if (top.classList && top.classList.contains('btn-startchat-wrap')) return true;
+        const tr = top.getBoundingClientRect();
+        const er = el.getBoundingClientRect();
+        return Math.abs(tr.width - er.width) <= 24 && Math.abs(tr.height - er.height) <= 24;
+    };
     const elementState = (el) => {
         const rect = el.getBoundingClientRect();
         const style = getComputedStyle(el);
@@ -94,30 +138,31 @@ CHAT_BUTTON_SCRIPT_FOR_TESTS = """
         );
         const inViewport = visible && rect.bottom > 0 && rect.right > 0 &&
             rect.top < innerHeight && rect.left < innerWidth;
-        const x = Math.min(Math.max(rect.x + rect.width / 2, 0), innerWidth - 1);
-        const y = Math.min(Math.max(rect.y + rect.height / 2, 0), innerHeight - 1);
+        const x = Math.min(Math.max(rect.x + rect.width / 2, 0), Math.max(innerWidth - 1, 0));
+        const y = Math.min(Math.max(rect.y + rect.height / 2, 0), Math.max(innerHeight - 1, 0));
         const top = inViewport ? document.elementFromPoint(x, y) : null;
-        const topmost = !!(top && (top === el || el.contains(top)));
-        return {rect, visible, inViewport, topmost};
+        const topmost = !!(top && (top === el || el.contains(top) || isTightWrapper(top, el)));
+        return {rect, visible, inViewport, top, topmost};
     };
     const isVisible = (el) => elementState(el).visible;
     const score = (item) => {
         const el = item.el;
-        const text = (el.innerText || el.textContent || '').trim();
+        const btnText = (el.innerText || el.textContent || '').trim();
         const ka = el.getAttribute('ka') || '';
         const redirectUrl = el.getAttribute('redirect-url') || '';
         const dataUrl = el.getAttribute('data-url') || '';
+        const href = el.getAttribute('href') || '';
         const tagName = String(el.tagName || '').toLowerCase();
         let value = 0;
-        if (isVisible(el)) value += 1000;
         const state = elementState(el);
+        if (state.visible) value += 1000;
         if (state.inViewport) value += 500;
         if (state.topmost) value += 300;
-        if (tagName === 'a') value += 200;
-        if (redirectUrl.includes('/web/geek/chat')) value += 300;
+        if (tagName === 'a' || tagName === 'button') value += 200;
+        if (redirectUrl.includes('/web/geek/chat') || href.includes('/web/geek/chat')) value += 300;
         if (dataUrl.includes('/friend/add')) value += 250;
         if (el.classList && el.classList.contains('btn-startchat')) value += 120;
-        if (text.includes('沟通')) value += 80;
+        if (btnText.includes('沟通') || btnText.includes('立即聊') || btnText.includes('继续聊')) value += 80;
         if (ka === 'job_detail_chat' || ka.includes('go_chat') || ka.includes('gochat')) value += 60;
         if (el.classList && el.classList.contains('btn-startchat-wrap')) value -= 100;
         return value - item.priority;
@@ -128,13 +173,17 @@ CHAT_BUTTON_SCRIPT_FOR_TESTS = """
             if (!isVisible(el) || el.matches(':disabled') || el.closest('[inert], [aria-disabled="true"]')) {
                 return false;
             }
-            const text = (el.innerText || el.textContent || '').trim();
+            const btnText = (el.innerText || el.textContent || '').trim();
             const ka = el.getAttribute('ka') || '';
             const redirectUrl = el.getAttribute('redirect-url') || '';
             const dataUrl = el.getAttribute('data-url') || '';
+            const href = el.getAttribute('href') || '';
             return (
-                text.includes('沟通') ||
+                btnText.includes('沟通') ||
+                btnText.includes('立即聊') ||
+                btnText.includes('继续聊') ||
                 redirectUrl.includes('/web/geek/chat') ||
+                href.includes('/web/geek/chat') ||
                 dataUrl.includes('/friend/add') ||
                 ka === 'job_detail_chat' ||
                 ka.includes('go_chat') ||
@@ -146,34 +195,116 @@ CHAT_BUTTON_SCRIPT_FOR_TESTS = """
     if (!btn) return JSON.stringify({
         success: false,
         error: candidates.length ? 'chat_button_unavailable' : 'no_chat_button',
-        candidates: candidates.map((item) => {
+        diag: {
+            ...diagBase(),
+            candidateCount: candidates.length,
+            reason: candidates.length ? 'no_visible_matching_candidate' : 'no_candidate_selector_matched',
+        },
+        candidates: candidates.slice(0, 8).map((item) => {
             const el = item.el;
-            const text = (el.innerText || el.textContent || '').trim();
+            const btnText = (el.innerText || el.textContent || '').trim();
             return {
-                text,
+                text: btnText.slice(0, 30),
                 ka: el.getAttribute('ka'),
-                className: String(el.className || ''),
+                className: String(el.className || '').slice(0, 80),
                 tagName: el.tagName,
-                redirectUrl: el.getAttribute('redirect-url'),
+                redirectUrl: el.getAttribute('redirect-url') || el.getAttribute('href'),
                 dataUrl: el.getAttribute('data-url'),
                 visible: isVisible(el)
             };
         })
     });
+    const tryClearNonRiskBlocker = (topEl) => {
+        if (!topEl) return false;
+        const overlay = topEl.closest(
+            '.dialog-wrap, .boss-popup__wrapper, .popup-wrap, .modal-wrap, [role="dialog"], [class*="popup"], [class*="banner"]'
+        );
+        if (!overlay) return false;
+        const overlayText = String(overlay.innerText || overlay.textContent || '');
+        if (/登录|扫码|安全验证|滑块|验证码|访问异常|频率|受限/.test(overlayText)) return false;
+        const closeBtn = overlay.querySelector(
+            '.icon-close, .boss-popup__close, .dialog-close, .close-btn, .close, [ka*="close"], [aria-label*="关闭"]'
+        );
+        if (!closeBtn) return false;
+        closeBtn.click();
+        return true;
+    };
+    const isStickyHeader = (topEl) => {
+        let cur = topEl;
+        for (let depth = 0; depth < 6 && cur && cur !== document.body; depth += 1) {
+            const st = getComputedStyle(cur);
+            if (st.position === 'fixed' || st.position === 'sticky') {
+                const r = cur.getBoundingClientRect();
+                if (r.top <= 40 && r.bottom <= Math.max(innerHeight * 0.45, 220)) {
+                    return true;
+                }
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    };
+    const hasBlockingModal = () => {
+        const modals = Array.from(document.querySelectorAll(
+            '.dialog-wrap, .boss-popup__wrapper, .login-dialog, [role="dialog"]'
+        ));
+        return modals.some((node) => {
+            const r = node.getBoundingClientRect();
+            const st = getComputedStyle(node);
+            return !!(r.width > 80 && r.height > 80 && st.display !== 'none' && st.visibility !== 'hidden');
+        });
+    };
     btn.scrollIntoView({block: 'center', inline: 'center'});
-    const {rect, topmost} = elementState(btn);
-    if (!topmost) return JSON.stringify({success: false, error: 'chat_button_unavailable'});
+    let state = elementState(btn);
+    let mitigation = '';
+    if (!state.topmost && state.top) {
+        if (isStickyHeader(state.top)) {
+            window.scrollBy(0, -140);
+            state = elementState(btn);
+            mitigation = 'scroll_offset';
+        }
+        if (!state.topmost && state.top && tryClearNonRiskBlocker(state.top)) {
+            state = elementState(btn);
+            mitigation = mitigation ? mitigation + '+dismiss_overlay' : 'dismiss_overlay';
+        }
+    }
+    const backgroundHitEmpty = (
+        !state.topmost &&
+        state.visible &&
+        state.inViewport &&
+        (!state.top || state.top === document.documentElement || state.top === document.body) &&
+        !hasBlockingModal()
+    );
+    if (!state.topmost && !backgroundHitEmpty) {
+        return JSON.stringify({
+            success: false,
+            error: 'chat_button_unavailable',
+            diag: {
+                ...diagBase(),
+                candidateCount: candidates.length,
+                reason: state.inViewport ? 'button_obstructed' : 'button_outside_viewport',
+                mitigation,
+                blocker: describeElement(state.top),
+            },
+        });
+    }
     btn.click();
+    const rect = state.rect;
+    const redirectAttr = btn.getAttribute('redirect-url') || '';
+    const hrefAttr = btn.getAttribute('href') || '';
+    const redirectUrl = redirectAttr.startsWith('/web/geek/chat')
+        ? redirectAttr
+        : (hrefAttr.startsWith('/web/geek/chat') ? hrefAttr : redirectAttr);
     return JSON.stringify({
         success: true,
-        interaction: 'dom_click',
+        interaction: backgroundHitEmpty ? 'dom_click_bg_bypass' : 'dom_click',
+        mitigation,
         x: rect.x + rect.width / 2,
         y: rect.y + rect.height / 2,
         button_text: (btn.innerText || btn.textContent || '').trim(),
         ka: btn.getAttribute('ka'),
         className: String(btn.className || ''),
         tagName: btn.tagName,
-        redirectUrl: btn.getAttribute('redirect-url'),
+        redirectUrl: redirectUrl || null,
         dataUrl: btn.getAttribute('data-url'),
         visible: isVisible(btn)
     });
@@ -186,6 +317,8 @@ BOSS_CONTACT_TERMINAL_ERRORS = frozenset({
     "job_page_unavailable", "job_page_wrong_target", "captcha", "rate_limit", "blocked", "login_required",
 })
 BOSS_CONTACT_FAILURE_MESSAGES = {
+    "browser_disconnected": "浏览器未连接或调试端口已断开，无法打开岗位页",
+    "job_page_network_error": "BOSS 岗位页网络加载失败，未点击沟通",
     "job_page_loading": "BOSS 岗位页未加载完成，未点击沟通",
     "job_page_wrong_target": "BOSS 打开的页面与已复核的岗位不一致，未点击沟通",
     "job_page_unavailable": "BOSS 岗位已关闭或下架",
@@ -197,6 +330,52 @@ BOSS_CONTACT_FAILURE_MESSAGES = {
     "rate_limit": "BOSS 提示访问频繁，已停止发送",
     "blocked": "BOSS 提示访问受限，已停止发送",
 }
+
+# 后台页面卡在加载中/无按钮/网络异常时，允许在轮询中自动刷新恢复一次。
+_RELOADABLE_CONTACT_ERRORS = frozenset({
+    "job_page_loading", "no_chat_button", "no_response", "job_page_network_error",
+})
+
+
+def _format_contact_diagnostic(result: dict) -> str:
+    """将 JS 返回的非敏感诊断字段压缩为可读排查摘要，便于日志、历史记录与前端定位。"""
+    diag = result.get("diag") if isinstance(result, dict) else None
+    if not isinstance(diag, dict):
+        return ""
+    parts: list[str] = []
+    reason = str(diag.get("reason") or "").strip()
+    if reason == "redirected_to_listing_or_home":
+        parts.append("岗位链接被平台重定向到首页/列表页，可能已下架或过期")
+    elif reason:
+        parts.append(f"原因={reason}")
+    ready_state = str(diag.get("readyState") or "").strip()
+    if ready_state and ready_state != "complete":
+        parts.append(f"readyState={ready_state}")
+    candidate_count = diag.get("candidateCount")
+    if isinstance(candidate_count, int):
+        parts.append(f"候选按钮={candidate_count}")
+    blocker = diag.get("blocker")
+    if isinstance(blocker, dict):
+        tag = str(blocker.get("tagName") or "").lower()
+        cls = str(blocker.get("className") or "").strip().split(" ")[0]
+        btext = str(blocker.get("text") or "").strip()[:20]
+        label = f"{tag}.{cls}" if cls else tag
+        if btext:
+            label = f"{label}({btext})" if label else btext
+        if label:
+            parts.append(f"遮挡={label}")
+    host = str(diag.get("host") or "").strip()
+    pathname = str(diag.get("pathname") or "").strip()
+    title = str(diag.get("title") or "").strip()
+    if result.get("error") == "job_page_wrong_target":
+        actual = f"{host}{pathname}" if host and host != "www.zhipin.com" else (pathname or host)
+        if actual:
+            parts.append(f"实际页面={actual[:80]}")
+        if title:
+            parts.append(f"标题={title[:36]}")
+    elif pathname and result.get("error") == "no_chat_button":
+        parts.append(f"路径={pathname[:60]}")
+    return "；".join(parts)
 
 
 def _parse_js_result(result) -> dict:
@@ -422,39 +601,78 @@ def _handle_greet_popup(
     if state.get("kind") == "startchat_dialog":
         if click_result and _navigate_to_chat_redirect(target_id, click_result):
             return {"success": True, "action": "startchat_redirected"}
-        return {
-            "success": False,
-            "error": "startchat_redirect_unavailable",
-            "history_detail": "首次沟通弹窗缺少可验证的聊天地址，已停止发送且未切换前台",
-            "skip_backoff": True,
-        }
+        # 若按钮没有直跳聊天页地址，则在后台首次沟通弹窗内安全输入并提交招呼语。
+        return _submit_startchat_greeting(target_id, greeting)
     return {"success": True, "action": "no_popup"}
 
 
+def _extract_boss_job_tokens(job: dict) -> list[str]:
+    """提取可用于识别目标会话的岗位 ID 与链接加密 token。"""
+    tokens: list[str] = []
+    for raw in (job.get("id"), job.get("source_job_id")):
+        text = str(raw or "").strip()
+        if text and text not in tokens:
+            tokens.append(text)
+    url = str(job.get("url") or "").strip()
+    if url:
+        match = re.search(r"/job_detail/([^/?#.]+)", url)
+        if match:
+            token = match.group(1).strip()
+            if token and token not in tokens:
+                tokens.append(token)
+    return tokens
+
+
 def _chat_target_matches_job(target_id: str, job: dict) -> bool:
-    job_id = json.dumps(str(job.get("id") or ""), ensure_ascii=False)
+    tokens_json = json.dumps(_extract_boss_job_tokens(job), ensure_ascii=False)
     company = json.dumps(str(job.get("company") or ""), ensure_ascii=False)
     title = json.dumps(str(job.get("title") or ""), ensure_ascii=False)
     result = _parse_js_result(evaluate(target_id, f"""
     (() => {{
         const normalize = (value) => String(value || '').replace(/\\s+/g, '').toLowerCase();
-        const expectedId = normalize({job_id});
+        const stripPunct = (value) => normalize(value).replace(/[\\p{{P}}\\p{{S}}]/gu, '');
+        const normalizeCompany = (value) => stripPunct(value)
+            .replace(/(网络科技有限公司|信息技术有限公司|信息科技有限公司|科技有限公司|股份有限公司|有限责任公司|有限公司|集团|科技|网络)$/g, '');
+        const expectedTokens = ({tokens_json}).map((t) => normalize(t)).filter(Boolean);
         const expectedCompany = normalize({company});
+        const expectedCompanyCore = normalizeCompany({company});
         const expectedTitle = normalize({title});
+        const expectedTitleClean = stripPunct({title});
         const activeRoots = Array.from(new Set([
             document.querySelector('.chat-conversation'),
-            document.querySelector('.friend-content.selected')
+            document.querySelector('.friend-content.selected'),
+            document.querySelector('.position-content'),
+            document.querySelector('.chat-position-content')
         ].filter(Boolean)));
         const activeText = normalize(
             activeRoots.map((element) => element.innerText || element.textContent || '').join(' ')
         );
-        const activeHtml = activeRoots.map((element) => element.outerHTML || '').join(' ');
-        const idMatch = !!expectedId && (
-            location.href.includes(expectedId) ||
-            activeHtml.includes(expectedId)
+        const activeClean = stripPunct(activeText);
+        const activeHtml = normalize(activeRoots.map((element) => element.outerHTML || '').join(' '));
+        const hrefNorm = normalize(location.href);
+        const idMatch = expectedTokens.some((token) =>
+            token.length >= 6 && (hrefNorm.includes(token) || activeHtml.includes(token))
         );
-        const identityMatch = !!expectedCompany && activeText.includes(expectedCompany) &&
-            (!expectedTitle || activeText.includes(expectedTitle));
+        const companyNodes = Array.from(document.querySelectorAll(
+            '.friend-content.selected .name-box span, .chat-conversation .base-info span, .chat-conversation .company-name'
+        )).map((el) => normalizeCompany(el.innerText || el.textContent || '')).filter((s) => s.length >= 2);
+        const companyMatch = !!expectedCompany && (
+            activeText.includes(expectedCompany)
+            || (expectedCompanyCore.length >= 2 && (
+                activeClean.includes(expectedCompanyCore)
+                || companyNodes.some((actualCore) =>
+                    actualCore === expectedCompanyCore
+                    || actualCore.includes(expectedCompanyCore)
+                    || expectedCompanyCore.includes(actualCore)
+                )
+            ))
+        );
+        const titlePrefix = expectedTitleClean.slice(0, 6);
+        const titleMatch = !expectedTitle
+            || activeText.includes(expectedTitle)
+            || (expectedTitleClean.length >= 4 && activeClean.includes(expectedTitleClean))
+            || (titlePrefix.length >= 6 && activeClean.includes(titlePrefix));
+        const identityMatch = companyMatch && titleMatch;
         return JSON.stringify({{success: true, matches: idMatch || identityMatch}});
     }})()
     """))
@@ -468,6 +686,7 @@ def _wait_for_chat_page(
     job: dict | None = None,
     excluded_target_ids: set[str] | None = None,
 ) -> dict:
+    excluded = set(excluded_target_ids or ())
     for _ in range(attempts):
         if _sleep_or_stop(0.5, stop_event):
             close_tab(target_id)
@@ -477,15 +696,20 @@ def _wait_for_chat_page(
             if job is None or _chat_target_matches_job(target_id, job):
                 return {"success": True, "target_id": target_id}
         if job is not None:
-            for candidate in get_page_targets():
+            targets = get_page_targets()
+            # 优先检查本次点击后新打开的聊天标签页，避免旧聊天标签页干扰。
+            chat_candidates = [
+                candidate for candidate in targets
+                if str(candidate.get("targetId") or "")
+                and str(candidate.get("targetId") or "") != target_id
+                and "/web/geek/chat" in str(candidate.get("url") or "")
+            ]
+            chat_candidates.sort(
+                key=lambda item: 0 if str(item.get("targetId") or "") not in excluded else 1
+            )
+            for candidate in chat_candidates:
                 candidate_id = str(candidate.get("targetId") or "")
-                candidate_url = str(candidate.get("url") or "")
-                if (
-                    candidate_id
-                    and candidate_id != target_id
-                    and "/web/geek/chat" in candidate_url
-                    and _chat_target_matches_job(candidate_id, job)
-                ):
+                if _chat_target_matches_job(candidate_id, job):
                     return {"success": True, "target_id": candidate_id, "opened_new_tab": True}
     return {"success": False, "error": "chat_navigation_timeout"}
 
@@ -498,12 +722,33 @@ def _click_chat_button(
     click_chat_js = CHAT_BUTTON_SCRIPT_FOR_TESTS.replace("__EXPECTED_BOSS_JOB__", json.dumps(expected))
 
     last_result: dict = {"success": False, "error": "no_chat_button"}
+    reloaded = False
+    reloadable_streak = 0
+    reload_threshold = max(8, attempts // 3) if attempts >= 8 else attempts + 1
+
     for attempt in range(max(1, attempts)):
         if _stop_requested(stop_event):
             return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
         last_result = _parse_js_result(evaluate(target_id, click_chat_js))
         if last_result.get("success") or last_result.get("error") in BOSS_CONTACT_TERMINAL_ERRORS:
             return last_result
+
+        error_code = str(last_result.get("error") or "")
+        if error_code in _RELOADABLE_CONTACT_ERRORS:
+            reloadable_streak += 1
+        else:
+            reloadable_streak = 0
+
+        # 后台页长时间停留在骨架/加载/网络异常时，静默刷新一次避免死等。
+        if not reloaded and reloadable_streak >= reload_threshold and attempt < attempts - 2:
+            reloaded = True
+            reloadable_streak = 0
+            console.print(f"[yellow]    ! 后台岗位页状态异常 ({error_code})，尝试静默刷新一次[/yellow]")
+            navigate(target_id, job_url)
+            if _sleep_or_stop(2, stop_event):
+                return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
+            continue
+
         if attempt < attempts - 1 and _sleep_or_stop(1, stop_event):
             return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
 
@@ -590,9 +835,9 @@ def _verify_greeting_in_chat_list(
     """Confirm an ambiguous send from the matching BOSS chat-list row.
 
     A cleared input only proves that the page handled the submit action. Require
-    the target company and complete greeting in the same row before recording a
-    success, so this fallback cannot cause an automatic duplicate or false sent
-    state.
+    the target company and complete greeting (or unambiguous ellipsis-truncated
+    prefix of the greeting) in the same row before recording a success, so this
+    fallback cannot cause an automatic duplicate or false sent state.
     """
     company = " ".join(str(job.get("company") or "").split())
     expected = " ".join(str(greeting or "").split())
@@ -609,22 +854,55 @@ def _verify_greeting_in_chat_list(
         expected_json = json.dumps(expected, ensure_ascii=False)
         expression = f"""
         (() => {{
-			const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim();
+            const normalize = (value) => String(value || '')
+                .replace(/[\\u200b-\\u200f\\ufeff]/g, '')
+                .replace(/\\s+/g, ' ')
+                .trim();
+            const stripPunct = (value) => normalize(value).toLowerCase().replace(/[\\p{{P}}\\p{{S}}\\s]/gu, '');
+            const normalizeCompany = (value) => stripPunct(value)
+                .replace(/(网络科技有限公司|信息技术有限公司|信息科技有限公司|科技有限公司|股份有限公司|有限责任公司|有限公司|集团|科技|网络)$/g, '');
             const expectedCompany = normalize({company_json});
+            const expectedCompanyCore = normalizeCompany({company_json});
             const expectedGreeting = normalize({expected_json});
+            const expectedGreetingCompact = expectedGreeting.replace(/\\s+/g, '');
+            const messageMatches = (rawMsg) => {{
+                const actualMessage = normalize(rawMsg);
+                if (!actualMessage) return false;
+                if (actualMessage.includes(expectedGreeting)) return true;
+                const cleaned = actualMessage
+                    .replace(/^(\\[(?:已读|未读|送达|草稿)\\]|(?:已读|未读|送达|我[:：]))\\s*/g, '')
+                    .trim();
+                const truncated = /(?:\\.{{2,}}|…)$/.test(cleaned);
+                const previewCore = cleaned.replace(/(?:\\.{{2,}}|…)+$/g, '').trim();
+                const previewCompact = previewCore.replace(/\\s+/g, '');
+                if (!previewCompact) return false;
+                if (expectedGreetingCompact === previewCompact) return true;
+                const minPrefix = truncated ? 8 : 12;
+                return previewCompact.length >= minPrefix && expectedGreetingCompact.startsWith(previewCompact);
+            }};
             const rows = Array.from(document.querySelectorAll('li[role=listitem]'));
             const matched = rows.some((row) => {{
                 const nameBox = row.querySelector('.name-box');
                 const spans = nameBox ? Array.from(nameBox.querySelectorAll('span')) : [];
                 const actualCompany = normalize(spans.length >= 2 ? spans[1].textContent : '');
+                const actualCompanyCore = normalizeCompany(actualCompany);
                 const lastMessage = row.querySelector('.last-msg-text, .last-msg, .message-text');
-                const actualMessage = normalize(lastMessage ? lastMessage.textContent : row.innerText);
-                const companyMatches = actualCompany && (
+                const actualMessage = lastMessage ? lastMessage.textContent : row.innerText;
+                const companyMatches = Boolean(actualCompany) && (
                     actualCompany === expectedCompany
                     || actualCompany.includes(expectedCompany)
                     || expectedCompany.includes(actualCompany)
+                    || (
+                        expectedCompanyCore.length >= 2
+                        && actualCompanyCore.length >= 2
+                        && (
+                            actualCompanyCore === expectedCompanyCore
+                            || actualCompanyCore.includes(expectedCompanyCore)
+                            || expectedCompanyCore.includes(actualCompanyCore)
+                        )
+                    )
                 );
-                return companyMatches && actualMessage.includes(expectedGreeting);
+                return companyMatches && messageMatches(actualMessage);
             }});
             return JSON.stringify({{success: true, matched}});
         }})()
@@ -643,7 +921,7 @@ def _verify_greeting_in_chat_list(
 
 
 def _submit_chat_message_background(target_id: str, greeting: str) -> dict:
-    """Use OfferPilot's original Vue submit path without foregrounding Chrome."""
+    """Use OfferPilot's Vue submit path with a standard DOM fallback without foregrounding Chrome."""
     greeting_escaped = json.dumps(greeting, ensure_ascii=False)
     result = _parse_js_result(evaluate(target_id, f"""
     (() => {{
@@ -659,23 +937,44 @@ def _submit_chat_message_background(target_id: str, greeting: str) -> dict:
             }}
             element = element.parentElement;
         }}
-        if (!vue || typeof vue.handleSubmit !== 'function') {{
-            return JSON.stringify({{success: false, error: 'legacy_submit_unavailable'}});
+        if (vue && typeof vue.handleSubmit === 'function') {{
+            input.innerText = {greeting_escaped};
+            input.dispatchEvent(new InputEvent('input', {{
+                bubbles: true,
+                inputType: 'insertText',
+                data: {greeting_escaped}
+            }}));
+            if (vue._data) vue._data.enableSubmit = true;
+            vue.handleSubmit();
+            return JSON.stringify({{success: true, action: 'chat_submitted_background'}});
         }}
 
+        // 兜底：不依赖 Vue 2 私有钩子，直接派发标准输入事件并点击已启用的发送按钮。
+        input.focus();
         input.innerText = {greeting_escaped};
+        input.dispatchEvent(new InputEvent('beforeinput', {{
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: {greeting_escaped}
+        }}));
         input.dispatchEvent(new InputEvent('input', {{
             bubbles: true,
             inputType: 'insertText',
             data: {greeting_escaped}
         }}));
-        if (vue._data) vue._data.enableSubmit = true;
-        vue.handleSubmit();
-        return JSON.stringify({{success: true, action: 'chat_submitted_background'}});
+        input.dispatchEvent(new Event('change', {{bubbles: true}}));
+        const sendBtn = document.querySelector('.btn-send');
+        const enabled = !!(sendBtn && !sendBtn.disabled && !sendBtn.classList.contains('disabled'));
+        if (enabled) {{
+            sendBtn.click();
+            return JSON.stringify({{success: true, action: 'chat_submitted_dom'}});
+        }}
+        return JSON.stringify({{success: false, error: 'legacy_submit_unavailable'}});
     }})()
     """))
     if result.get("success"):
-        return {"success": True, "action": "chat_submitted_background"}
+        return {"success": True, "action": str(result.get("action") or "chat_submitted_background")}
     return result
 
 
@@ -685,6 +984,8 @@ def _fill_chat_input(target_id: str, greeting: str) -> dict:
     (() => {
         const input = document.querySelector('#chat-input');
         if (!input) return JSON.stringify({success: false, error: 'no_chat_input'});
+        input.scrollIntoView({block: 'center', inline: 'center'});
+        input.focus();
         return JSON.stringify({success: true});
     })()
     """))
@@ -766,6 +1067,130 @@ JS_SEND_GREETING = """
 """
 
 
+def _open_job_tab_with_retry(
+    url: str, stop_event, *, retries: int = 2,
+) -> tuple[str | None, str | None]:
+    """在后台打开岗位详情页；首次失败时做短退避重试并区分浏览器断连。"""
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        if _stop_requested(stop_event):
+            return None, "stopped"
+        target_id = new_tab(url, background=True)
+        if target_id:
+            return target_id, None
+        if attempt < attempts - 1:
+            if _sleep_or_stop(1.5, stop_event):
+                return None, "stopped"
+    health = check_chrome_connection()
+    if not isinstance(health, dict) or not health.get("connected"):
+        return None, "browser_disconnected"
+    return None, "open_page_failed"
+
+
+_JOB_PAGE_PRECHECK_SCRIPT = """
+(() => {
+    const expected = __EXPECTED_BOSS_JOB__;
+    const diagBase = () => ({
+        host: String(location.hostname || '').slice(0, 60),
+        pathname: String(location.pathname || '').slice(0, 120),
+        readyState: String(document.readyState || ''),
+        title: String(document.title || '').slice(0, 60),
+    });
+    if (
+        String(document.documentURI || '').startsWith('chrome-error:') ||
+        document.querySelector('#main-frame-error')
+    ) {
+        return JSON.stringify({ready: false, error: 'job_page_network_error', diag: diagBase()});
+    }
+    if (!document.body || document.readyState === 'loading' || location.href === 'about:blank') {
+        return JSON.stringify({ready: false, error: 'job_page_loading', diag: diagBase()});
+    }
+    const risk = JSON.parse(__BOSS_RISK_CHECK__).risk;
+    if (risk) return JSON.stringify({ready: false, error: risk, diag: diagBase()});
+    const text = document.body.innerText || '';
+    const title = document.title || '';
+    const closedMarkers = __CLOSED_MARKERS__;
+    if (closedMarkers.some(marker => text.includes(marker) || title.includes(marker))) {
+        return JSON.stringify({ready: false, error: 'job_page_unavailable', diag: diagBase()});
+    }
+    const actualHost = location.hostname.replace(/^www[.]/, '');
+    const actualPath = location.pathname.replace(/[/]$/, '');
+    if (actualHost !== expected.host || actualPath !== expected.path) {
+        const diag = diagBase();
+        if (
+            actualHost === expected.host && (
+                actualPath === '' ||
+                actualPath === '/' ||
+                actualPath.startsWith('/web/geek/job') ||
+                actualPath.startsWith('/web/geek/recommend') ||
+                actualPath.includes('404') ||
+                actualPath.includes('error')
+            )
+        ) {
+            diag.reason = 'redirected_to_listing_or_home';
+        }
+        return JSON.stringify({ready: false, error: 'job_page_wrong_target', diag});
+    }
+    if (!text.trim()) {
+        return JSON.stringify({ready: false, error: 'job_page_loading', diag: diagBase()});
+    }
+    return JSON.stringify({ready: true, diag: diagBase()});
+})()
+""".replace("__BOSS_RISK_CHECK__", JS_DETECT_COLLECTION_RISK).replace(
+    "__CLOSED_MARKERS__", json.dumps(JOB_CLOSED_MARKERS, ensure_ascii=False)
+)
+
+
+def _wait_for_job_page_ready(
+    target_id: str, stop_event, *, job_url: str, max_attempts: int = 10,
+) -> dict:
+    """在拟人浏览停顿前先确认页面已正常渲染，遇到风控/下架/登录失效立即提前返回。
+
+    对 ``job_page_wrong_target`` 连续确认 3 次（约 2–3 秒），防止 BOSS 瞬时中间跳转页误杀，
+    同时保留实际落地的路径与标题诊断信息。
+    """
+    target = urlsplit(job_url)
+    expected = {"host": (target.hostname or "").removeprefix("www."), "path": target.path.rstrip("/")}
+    script = _JOB_PAGE_PRECHECK_SCRIPT.replace("__EXPECTED_BOSS_JOB__", json.dumps(expected))
+    started = time.monotonic()
+    reloaded = False
+    wrong_target_streak = 0
+    last_state: dict = {}
+    for attempt in range(max(1, max_attempts)):
+        if _stop_requested(stop_event):
+            return {"ready": False, "error": "stopped", "elapsed": time.monotonic() - started}
+        state = _parse_js_result(evaluate(target_id, script, timeout=8))
+        last_state = state
+        if state.get("ready"):
+            return {"ready": True, "elapsed": time.monotonic() - started, "diag": state.get("diag")}
+        error = str(state.get("error") or "")
+        if error == "job_page_wrong_target":
+            wrong_target_streak += 1
+            if wrong_target_streak >= 3 or attempt >= max_attempts - 1:
+                return {
+                    "ready": False,
+                    "error": error,
+                    "diag": state.get("diag"),
+                    "elapsed": time.monotonic() - started,
+                }
+        else:
+            wrong_target_streak = 0
+            if error in BOSS_CONTACT_TERMINAL_ERRORS:
+                return {
+                    "ready": False,
+                    "error": error,
+                    "diag": state.get("diag"),
+                    "elapsed": time.monotonic() - started,
+                }
+        if not reloaded and error != "job_page_wrong_target" and (error == "job_page_network_error" or attempt >= 5):
+            reloaded = True
+            console.print(f"[yellow]    ! 岗位详情页加载缓慢 ({error or 'loading'})，后台静默刷新一次[/yellow]")
+            navigate(target_id, job_url)
+        if attempt < max_attempts - 1 and _sleep_or_stop(1, stop_event):
+            return {"ready": False, "error": "stopped", "elapsed": time.monotonic() - started}
+    return {"ready": True, "elapsed": time.monotonic() - started, "diag": last_state.get("diag")}
+
+
 def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tuple[dict, str | None]:
     if str(job.get("source_platform") or "boss") == "zhilian":
         # 智联没有「先沟通」流程：立即投递即把简历与平台预置招呼语一起发出。
@@ -799,8 +1224,18 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                 "error": exc.reason,
                 "history_detail": "为了账户安全，已达到平台页面访问上限或仍处于风险冷却",
             }, None
-    target_id = new_tab(job["url"], background=True)
+    open_retries = int(throttle_config.get("_open_page_retries", 2))
+    target_id, open_error = _open_job_tab_with_retry(job["url"], stop_event, retries=open_retries)
     if not target_id:
+        if open_error == "stopped":
+            return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None
+        if open_error == "browser_disconnected":
+            return {
+                "success": False,
+                "error": "browser_disconnected",
+                "history_detail": BOSS_CONTACT_FAILURE_MESSAGES["browser_disconnected"],
+                "skip_backoff": True,
+            }, None
         return {"success": False, "error": "open_page_failed", "history_detail": "无法打开页面", "skip_backoff": True}, None
 
     if _stop_requested(stop_event):
@@ -810,9 +1245,29 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
     browse_min = throttle_config.get("browse_duration_min", 15)
     browse_max = throttle_config.get("browse_duration_max", 30)
     if throttle_config.get("browse_before_greet", True):
-        import random
+        # 先确认页面是否正常就绪，遇到登录失效/风控/下架提前中止，再补足拟人浏览时长。
+        precheck = _wait_for_job_page_ready(target_id, stop_event, job_url=job["url"])
+        precheck_error = str(precheck.get("error") or "")
+        if precheck_error == "stopped":
+            close_tab(target_id)
+            return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None
+        if precheck_error in BOSS_CONTACT_TERMINAL_ERRORS:
+            close_tab(target_id)
+            diag_hint = _format_contact_diagnostic(precheck)
+            if diag_hint:
+                console.print(f"[yellow]    ! 岗位页预检诊断 ({precheck_error}): {diag_hint}[/yellow]")
+            detail = BOSS_CONTACT_FAILURE_MESSAGES[precheck_error]
+            if diag_hint:
+                detail = f"{detail}（{diag_hint}）"
+            return {
+                "success": False,
+                "error": precheck_error,
+                "history_detail": detail,
+                "skip_backoff": precheck_error not in {"captcha", "rate_limit", "blocked"},
+            }, None
         browse_time = random.uniform(browse_min, browse_max)
-        if _sleep_or_stop(browse_time, stop_event):
+        remaining_browse = max(3.0, browse_time - float(precheck.get("elapsed") or 0.0))
+        if _sleep_or_stop(remaining_browse, stop_event):
             close_tab(target_id)
             return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None
 
@@ -825,10 +1280,16 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
             return result1a, None
         if error not in BOSS_CONTACT_FAILURE_MESSAGES:
             error = "boss_page_read_failed"
+        diag_hint = _format_contact_diagnostic(result1a)
+        if diag_hint:
+            console.print(f"[yellow]    ! 沟通按钮定位诊断 ({error}): {diag_hint}[/yellow]")
+        detail = BOSS_CONTACT_FAILURE_MESSAGES[error]
+        if diag_hint:
+            detail = f"{detail}（{diag_hint}）"
         return {
             "success": False,
             "error": error,
-            "history_detail": BOSS_CONTACT_FAILURE_MESSAGES[error],
+            "history_detail": detail,
             "skip_backoff": error not in {"captcha", "rate_limit", "blocked"},
         }, None
 
@@ -853,13 +1314,37 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
         target_id = _adopt_chat_target(target_id, chat_ready)
     if chat_ready.get("error") == "stopped":
         return chat_ready, None
+
+    # 若按钮带有合法的聊天页 redirect-url 但点击未自动跳转，直接在后台导航进入该会话页。
+    if (
+        not chat_ready.get("success")
+        and contact_action not in {"first_contact_submitted", "startchat_redirected"}
+        and _navigate_to_chat_redirect(target_id, result1a)
+    ):
+        console.print("[yellow]    ! 沟通按钮未自动跳转，改用按钮内置聊天地址在后台直跳[/yellow]")
+        chat_ready = _wait_for_chat_page(
+            target_id,
+            stop_event,
+            navigation_attempts,
+            job,
+            excluded_target_ids=existing_target_ids,
+        )
+        if chat_ready.get("success"):
+            target_id = _adopt_chat_target(target_id, chat_ready)
+        if chat_ready.get("error") == "stopped":
+            return chat_ready, None
+
     if not chat_ready.get("success") and contact_action not in {
         "first_contact_submitted",
         "startchat_redirected",
     }:
         console.print("[yellow]    ! 沟通按钮未跳转聊天页，尝试真实点击兜底[/yellow]")
-        if click_at(target_id, CHAT_BUTTON_SELECTOR):
-            if _sleep_or_stop(1, stop_event):
+        click_target = CHAT_BUTTON_SELECTOR
+        bx, by = result1a.get("x"), result1a.get("y")
+        if isinstance(bx, (int, float)) and isinstance(by, (int, float)) and bx > 0 and by > 0:
+            click_target = f"{bx:.1f},{by:.1f}"
+        if click_at(target_id, click_target):
+            if _sleep_or_stop(1.5, stop_event):
                 close_tab(target_id)
                 return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None
             popup_result = _handle_greet_popup(target_id, greeting, result1a)
@@ -969,6 +1454,10 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
 
     submit_result = _submit_chat_message_background(target_id, greeting)
     if not submit_result.get("success"):
+        # 回退到真实输入前再检查一次会话状态，防止上一策略已发出而造成重复发送。
+        if _message_delivery_state(target_id, greeting) == "delivered":
+            close_tab(target_id)
+            return {"success": True, "verified": True}, None
         input_result = _fill_chat_input(target_id, greeting)
         if not input_result.get("success"):
             return input_result, target_id
@@ -980,12 +1469,21 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                 "skip_backoff": True,
             }, target_id
         if not click_at(target_id, ".btn-send:not(.disabled)"):
-            return {
-                "success": False,
-                "error": "send_button_click_failed",
-                "history_detail": "招呼语已填入，但发送按钮点击失败，未标记成功",
-                "skip_backoff": True,
-            }, target_id
+            dom_clicked = _parse_js_result(evaluate(target_id, """
+            (() => {
+                const btn = document.querySelector('.btn-send:not(.disabled)');
+                if (!btn || btn.disabled) return JSON.stringify({success: false});
+                btn.click();
+                return JSON.stringify({success: true});
+            })()
+            """))
+            if not dom_clicked.get("success"):
+                return {
+                    "success": False,
+                    "error": "send_button_click_failed",
+                    "history_detail": "招呼语已填入，但发送按钮点击失败，未标记成功",
+                    "skip_backoff": True,
+                }, target_id
 
     for _ in range(max(1, verification_attempts)):
         if _sleep_or_stop(0.5, stop_event):
@@ -1249,7 +1747,7 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                     update_job_status(db, job["id"], "error")
                     update_job_last_error(db, job["id"], history_detail, error)
                     add_history(db, job["id"], "error", history_detail)
-                    if error == "login_required":
+                    if error in {"login_required", "browser_disconnected"}:
                         send_report["stop_reason"] = error
                         break
                     if result_data.get("skip_backoff"):

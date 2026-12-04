@@ -105,6 +105,10 @@ def send_zhilian_application(
         return _failure("invalid_job_url", "岗位链接不是智联招聘地址"), None
     target_id = new_tab(url, background=True)
     if not target_id:
+        if sleep_or_stop(1.5, stop_event) or stop_requested(stop_event):
+            return _failure("stopped", "用户已请求停止"), None
+        target_id = new_tab(url, background=True)
+    if not target_id:
         return _failure("open_page_failed", "无法打开页面"), None
 
     def done(result: dict, keep: bool = False) -> tuple[dict, str | None]:
@@ -116,13 +120,23 @@ def send_zhilian_application(
     if sleep_or_stop(random.uniform(4, 8), stop_event) or stop_requested(stop_event):
         return done(_failure("stopped", "用户已请求停止"))
 
-    state = _parse(evaluate(target_id, _PAGE_STATE_JS))
-    text = str(state.get("text") or "")
-    title = str(state.get("title") or "")
-    if any(marker in text for marker in RISK_MARKERS):
-        return done(_failure("captcha", "智联页面出现验证，已停止；请人工处理后再试", skip_backoff=False))
-    if any(marker in text or marker in title for marker in CLOSED_MARKERS):
-        return done(_failure("job_page_unavailable", "岗位已关闭或下架"))
+    # 后台标签页渲染较慢时最多等待 8 秒，避免一次性读取误报 no_apply_button。
+    state: dict = {}
+    ready_attempts = max(1, int(throttle_config.get("_zhilian_ready_attempts", 8)))
+    for attempt in range(ready_attempts):
+        if stop_requested(stop_event):
+            return done(_failure("stopped", "用户已请求停止"))
+        state = _parse(evaluate(target_id, _PAGE_STATE_JS))
+        text = str(state.get("text") or "")
+        title = str(state.get("title") or "")
+        if any(marker in text for marker in RISK_MARKERS):
+            return done(_failure("captcha", "智联页面出现验证，已停止；请人工处理后再试", skip_backoff=False))
+        if any(marker in text or marker in title for marker in CLOSED_MARKERS):
+            return done(_failure("job_page_unavailable", "岗位已关闭或下架"))
+        if state.get("has_apply") or state.get("has_continue"):
+            break
+        if attempt < ready_attempts - 1 and sleep_or_stop(1, stop_event):
+            return done(_failure("stopped", "用户已请求停止"))
     if not state.get("has_apply"):
         if state.get("has_continue"):
             # The page already offers 「继续沟通」: this job was delivered before.

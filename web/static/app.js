@@ -5270,7 +5270,9 @@ const DELIVERY_STATUS_META = {
 };
 
 const DELIVERY_ERROR_MESSAGES = {
+  browser_disconnected: '浏览器未连接或已关闭远程调试，请先检查连接状态。',
   open_page_failed: '无法打开岗位详情页。',
+  job_page_network_error: '岗位详情页网络加载失败，未发送。',
   job_page_loading: 'BOSS 岗位页未加载完成，未发送。',
   job_page_wrong_target: 'BOSS 打开的页面与本次复核的岗位不一致，未发送。',
   job_page_unavailable: '岗位已关闭或下架。',
@@ -5278,6 +5280,9 @@ const DELIVERY_ERROR_MESSAGES = {
   chat_button_unavailable: '岗位页的沟通按钮不可用，未发送。',
   boss_page_read_failed: '岗位页读取失败，未确认页面状态。',
   no_chat_input: '未进入该岗位的沟通会话。',
+  startchat_redirect_unavailable: '首次沟通弹窗未能进入聊天页，未发送。',
+  first_contact_delivery_unverified: '首次沟通已提交，但未确认结果；请到平台核实，避免重复发送。',
+  send_not_confirmed: '已尝试发送，但会话中未确认该招呼语；请到平台核实后再决定是否重发。',
   login_required: 'BOSS 需要重新登录，发送已停止。',
   captcha: 'BOSS 要求安全验证，发送已停止。',
   rate_limit: '平台提示操作频繁，发送已停止。',
@@ -5289,7 +5294,7 @@ function deliveryStatusBadge(delivery) {
   if (!delivery || !delivery.status) return el('span', { className: 'muted', text: '—' });
   const meta = DELIVERY_STATUS_META[String(delivery.status)] || [String(delivery.status), 'neutral', '·'];
   const status = badge(meta[0], meta[1], meta[2]);
-  const detail = DELIVERY_ERROR_MESSAGES[delivery.error_code];
+  const detail = delivery.error_detail || DELIVERY_ERROR_MESSAGES[delivery.error_code];
   if (detail) status.title = detail;
   return status;
 }
@@ -5417,7 +5422,9 @@ function deliveryProgressText(snapshot) {
         return `发送中：已成功 ${batch.sent || 0} 条，剩余在队列中；关闭弹窗后可在结果区查看。`;
       }
       const unknownText = batch.unknown ? `，${batch.unknown} 条读不到状态需到平台核实` : '';
-      const detail = batch.items?.length === 1 ? DELIVERY_ERROR_MESSAGES[batch.items[0].error_code] : '';
+      const detail = batch.items?.length === 1
+        ? (batch.items[0].error_detail || DELIVERY_ERROR_MESSAGES[batch.items[0].error_code])
+        : '';
       return `已提交：${batch.sent || 0} 成功，${batch.failed || 0} 失败，${batch.deferred || 0} 延后${unknownText}。${detail || '关闭弹窗后可在结果区查看。'}`;
     }
     return '已提交发送，正在后台执行；关闭弹窗后可在结果区查看。';
@@ -5587,8 +5594,9 @@ function renderDeliveryResults(snapshot) {
     row.append(el('span', { text: `${item.company || '—'}｜${item.title || '—'}` }));
     const meta = DELIVERY_STATUS_META[String(item.status)] || [String(item.status || '—'), 'neutral', '·'];
     row.append(badge(meta[0], meta[1], meta[2]));
-    if (item.error_code) row.append(el('span', {
-      className: 'muted', text: DELIVERY_ERROR_MESSAGES[item.error_code] || String(item.error_code)
+    if (item.error_detail || item.error_code) row.append(el('span', {
+      className: 'muted',
+      text: item.error_detail || DELIVERY_ERROR_MESSAGES[item.error_code] || String(item.error_code)
     }));
     list.append(row);
   });

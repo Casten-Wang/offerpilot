@@ -2251,6 +2251,12 @@ def _sync_deliveries(store: Store, boss_state: dict[str, Any]) -> list[dict[str,
             for item in preview.get("greetings") or []
             if isinstance(item, dict)
         }
+        error_details: dict[str, str] = {}
+        try:
+            if hasattr(offerpilot_runtime, "get_job_error_details"):
+                error_details = offerpilot_runtime.get_job_error_details(vendor_ids) or {}
+        except Exception:
+            error_details = {}
         stop_reason = ""
         if task_id and str(last.get("id") or "") == task_id:
             stop_reason = str(last.get("stop_reason") or "")
@@ -2264,14 +2270,19 @@ def _sync_deliveries(store: Store, boss_state: dict[str, Any]) -> list[dict[str,
             stop_reason = stop_reason or "task_not_started"
         counts = {"sent": 0, "failed": 0, "deferred": 0, "blocked": 0, "unknown": 0}
         for item in items:
-            greeting = by_vendor.get(str(item.get("offerpilot_id") or ""))
+            vendor_id = str(item.get("offerpilot_id") or "")
+            greeting = by_vendor.get(vendor_id)
             vendor_status = str((greeting or {}).get("status") or "")
             if vendor_status in offerpilot_runtime.DELIVERY_SENT_STATUSES:
                 item["status"] = "sent"
                 item["error_code"] = None
+                item.pop("error_detail", None)
             elif vendor_status == "error":
                 item["status"] = "failed"
                 item["error_code"] = greeting.get("last_error_code") or "send_error"
+                detail = str(error_details.get(vendor_id) or "").strip()
+                if detail:
+                    item["error_detail"] = detail
             elif stop_reason in DELIVERY_BLOCKED_REASONS:
                 item["status"] = "blocked"
                 item["error_code"] = stop_reason
@@ -2979,12 +2990,15 @@ def snapshot(mode: str, query: dict[str, str] | None = None) -> dict[str, Any]:
                 continue
             job_id = str(item.get("job_id") or "")
             if job_id:
-                latest_by_job[job_id] = {
+                entry = {
                     "batch_id": batch.get("batch_id"),
                     "status": item.get("status"),
                     "error_code": item.get("error_code"),
                     "finished_at": item.get("finished_at"),
                 }
+                if item.get("error_detail"):
+                    entry["error_detail"] = item.get("error_detail")
+                latest_by_job[job_id] = entry
     queue_view = [dict(row) for row in queue]
     # 判断置信度是独立结果（必备条件证据的充分度，缺失时取资料覆盖率），
     # 与队列里的 high_confidence 阈值标记不是一回事；这里只给队列行追加字段。
