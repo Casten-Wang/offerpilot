@@ -28,7 +28,7 @@
 | `CLAUDE.md` | 项目规范：模块所有权、修改边界、共享外壳与接口稳定性；改动前先读 |
 | `web/` | 本地网页工作台：`backend.py`、`server.py`、`offerpilot_runtime.py`、`static/`、`DESIGN.md` |
 | `vendor/offerpilot/` | OfferPilot 岗位自动化运行时（内嵌组件） |
-| `requirements-offerpilot.txt`、`run_web.sh` | 工作台启动所需的运行配置与脚本 |
+| `requirements-offerpilot.txt`、`run_career_demo.ps1`、`run_career_demo.sh`、`run_web.sh` | 工作台与双引擎安装、完整启动及单工作台启动脚本 |
 | `web/data/user/` | 唯一的本地数据目录（不提交）；岗位自动化运行时在 `web/data/user/offerpilot/` |
 | `PLAN.md`、`VERSIONS.md` | 架构决策与阶段 0 版本记录 |
 
@@ -40,51 +40,57 @@
 
 ### 环境要求
 
-- Python 3.11 及以上（开发机为 3.14），macOS / Linux 用 `sh`，Windows 用 PowerShell（命令见下文各处的 Windows 写法）。
-- Google Chrome：采集岗位与读取 HR 会话都通过你本机已登录的 Chrome 完成，不会另起浏览器。
-- 一个大模型服务的 API Key（Claude、DeepSeek、豆包或兼容接口）：评分、招呼语和对话助理需要；只看岗位池、个人资料等页面不需要。Key 只在网页「设置 › AI 接口设置」里填写，保存在本机被忽略的目录，不写进仓库、命令行或环境变量。
+- **Python 3.11 及以上**（macOS / Linux 用 `sh`，Windows 用 PowerShell）。
+- **Node.js 22 及以上**（采集岗位、发招呼语与读取 HR 会话的内置浏览器代理依赖 Node 22 原生 `WebSocket`，可用 `node -v` 检查；仅使用 AI 对话与简历功能时可不装）。
+- **Google Chrome**：采集岗位、发招呼语与读取 HR 会话都通过你本机已登录的 Chrome 在后台标签页静默完成，不会另起浏览器或抢占前台焦点。
+- **一个大模型服务的 API Key**（Claude、DeepSeek、豆包或兼容接口）：评分、招呼语和对话助理需要；只看岗位池、个人资料等页面不需要。Key 只在网页「设置 › AI 接口设置」里填写，保存在本机被忽略的目录，不写进仓库、命令行或环境变量。
+- **Redis（完全可选）**：不安装 Redis 也能零配置正常运行（自动优雅降级为本机内存/SQLite）。如需跨进程缓存与限流持久化，可额外安装 `pip install "redis>=5.0"` 并设置 `OFFERPILOT_REDIS_URL`，设计见 [docs/kv-cache-and-redis-design.md](docs/kv-cache-and-redis-design.md)。
 
-### 安装
+### 安装与一键启动（协作者本机部署推荐）
 
-在仓库根目录执行，只需一次。
+在仓库根目录执行，只需一次即可创建 `.venv`、装齐工作台与双引擎依赖并启动：
+
+**Windows（PowerShell，已在 Windows 真机跑通验证）**：
+
+```powershell
+.\run_career_demo.ps1 -Install
+```
+
+后续日常启动只需执行 `.\run_career_demo.ps1`（已内置 `-X utf8` 与 `NO_PROXY=127.0.0.1,localhost`）。
+
+**macOS / Linux**：
+
+```bash
+sh run_career_demo.sh --install
+```
+
+后续日常启动只需执行 `sh run_career_demo.sh`（或加可执行权限后 `./run_career_demo.sh`）。
+
+**手动分步安装与启动**（等价于上面的一键脚本）：
 
 ```bash
 python3 -m venv .venv
-```
-
-```bash
 .venv/bin/python -m pip install -r requirements-offerpilot.txt -r interview_agent/requirements.lock.txt
+NO_PROXY=127.0.0.1,localhost .venv/bin/python -X utf8 -B tools/run_career_demo.py --engine-root .
 ```
 
 第一个依赖文件是工作台与内嵌岗位自动化组件；第二个是对话助理、个人项目与模拟面试引擎。只想用工作台、不用对话助理时，可以只装第一个。
 
-### 启动
+### 启动说明
 
-**完整启动（推荐）**：工作台加两个本机引擎，对话助理、个人项目、模拟面试都可用。
-
-```bash
-NO_PROXY=127.0.0.1,localhost .venv/bin/python -B tools/run_career_demo.py --engine-root .
-```
+**完整启动（推荐）**：`run_career_demo.ps1` / `run_career_demo.sh` 会启动工作台加两个本机引擎，对话助理、个人项目、模拟面试和岗位自动化全部可用。
 
 终端出现 `OfferPilot: http://127.0.0.1:8766/` 即启动完成，浏览器打开该地址。按 `Ctrl+C` 停止全部服务。会占用本机 8766（工作台）、18747（公开样例引擎）、18748（个人引擎）三个端口，只监听 `127.0.0.1`。
 
 注意：这里不要加 `-I`，启动器需要把 `tools/` 加入模块搜索路径。没有模型 Key 时可加 `--knowledge-only`，只启动工作台和离线项目知识库。
 
-**只启动工作台**：不含对话助理，对应的 `/api/workbench-agent/*`、`/api/career-user/*` 会返回 503（提示先启动面试服务），其余页面正常。
+**只启动工作台（不含对话助理与模拟面试引擎）**：对应的 `/api/workbench-agent/*`、`/api/career-user/*` 会返回 503（提示先启动面试服务），其余页面正常。
 
 ```bash
 ./run_web.sh
 ```
 
-`run_web.sh` 在没有 `.venv` 时会自动创建并安装工作台依赖。
-
-**Windows（PowerShell）**：先在仓库根目录执行 `python -m venv .venv`，再 `.venv\Scripts\python.exe -m pip install -r requirements-offerpilot.txt -r interview_agent/requirements.lock.txt`，之后启动：
-
-```powershell
-.\run_career_demo.ps1
-```
-
-脚本使用仓库内的 `.venv`，等价于上面的完整启动命令。Windows 路径尚未在真机上跑通验证；`run_web.sh` 是 sh 脚本，Windows 上只启动工作台时请运行 `.venv\Scripts\python.exe -I -B web\server.py --host 127.0.0.1 --port 8766`。
+`run_web.sh` 在没有 `.venv` 时会自动创建并安装工作台依赖。Windows 上若只想启动纯工作台，请运行 `.venv\Scripts\python.exe -X utf8 -I -B web\server.py --host 127.0.0.1 --port 8766`。
 
 **停止与重启**：前台运行时按 `Ctrl+C` 停止。改了代码或配置后要重启，已在内存里的旧服务不会自动加载新代码。后台运行的服务先停掉旧的，再用「完整启动」命令重新起：
 
@@ -113,23 +119,28 @@ curl -s "http://127.0.0.1:8766/api/workbench-agent/conversations?mode=user" | he
 
 1. 打开 <http://127.0.0.1:8766/>，进入「08 设置 › AI 接口设置」，选服务商、填模型名和 API Key 并保存，再点「测试连接」。
 2. 在「04 个人资料」填写或导入简历；必填项缺失时，采集和完整流程都无法启动。
-3. 采集前先在本机 Chrome 里开启调试端口，并在这个 Chrome 里登录要用的招聘平台。macOS 示例（新版 Chrome 要求同时指定独立的数据目录）：
+3. 采集与发送前先在本机 Chrome 里开启远程调试，并在这个 Chrome 里登录**你自己的**招聘平台账号（跨机器不要拷贝旧电脑 Cookie）：
+   - **推荐方式（直接复用默认 Chrome 登录态）**：在 Chrome 地址栏打开 `chrome://inspect/#remote-debugging`，开启远程调试开关即可，无需重开浏览器。
+   - **独立隔离方式（可选）**：如希望使用独立数据目录，可用命令行启动调试端口 9222：
 
 ```bash
+# macOS
 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --remote-debugging-port=9222 --user-data-dir="$HOME/.offerpilot-chrome"
 ```
 
-Windows 与 Linux 同理（以下命令未在对应系统实测）：
-
 ```powershell
+# Windows (PowerShell)
 & "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="$env:USERPROFILE\.offerpilot-chrome"
 ```
 
 ```bash
+# Linux
 google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.offerpilot-chrome"
 ```
 
 4. 进入「03 岗位流水线 › 1 采集」，选任务类型和平台，点「检查环境」，全部通过后再开始。检查项里会明确写出缺什么。
+   - 换新电脑首次发送时，平台可能弹一次滑块/安全验证；系统会自动暂停，在 Chrome 里手动完成一次验证即可恢复。
+   - 发送失败时，工作台结果区与悬停提示会直接展示具体诊断原因；发送前阶段的瞬态失败可直接再次发起发送。
 
 ### 采集支持的平台
 

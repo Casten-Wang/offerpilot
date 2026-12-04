@@ -1697,11 +1697,12 @@ class GreetingPreviewTests(unittest.TestCase):
         self.assertEqual(item["selection"], "generated")
         self.assertEqual(item["style_issues"], ["太长了"])
         self.assertTrue(item["ready"])
+        self.assertEqual(item["last_error_code"], "")
         self.assertEqual(
             set(item),
             {
-                "id", "company", "title", "status", "greeting", "selection",
-                "style_issues", "reviewed", "ready", "materials",
+                "id", "company", "title", "status", "last_error_code", "greeting",
+                "selection", "style_issues", "reviewed", "ready", "materials",
             },
         )
         self.assertEqual(item["materials"], {"mapping": [], "greetings": {}})
