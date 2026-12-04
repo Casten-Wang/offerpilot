@@ -16,10 +16,11 @@ from interview_hub.store import ConflictError, NotFoundError, Store
 from .graph import InterviewWorkflow
 from .models import StartInterview, Turn
 from .model_adapter import ModelAdapter, ModelError
+from .redis_store import get_redis_service
 from .repository import Repository
 
 
-def create_app(db_path, checkpoint_path, owner, token, agent=None, *, career_root=None, career_options=None):
+def create_app(db_path, checkpoint_path, owner, token, agent=None, *, career_root=None, career_options=None, redis_service=None):
     if not owner or not isinstance(token, str) or len(token) < 20:
         raise ValueError("A local owner and a service token of at least 20 characters are required")
     if Path(db_path).resolve() == Path(checkpoint_path).resolve():
@@ -29,7 +30,9 @@ def create_app(db_path, checkpoint_path, owner, token, agent=None, *, career_roo
 
     @asynccontextmanager
     async def lifespan(app):
-        execution = agent if agent is not None else await ModelAdapter().start()
+        redis_svc = redis_service if redis_service is not None else get_redis_service()
+        app.state.redis = redis_svc
+        execution = agent if agent is not None else await ModelAdapter(redis_service=redis_svc).start()
         if getattr(execution, "managed", False):
             await execution.start()
         try:
@@ -41,7 +44,8 @@ def create_app(db_path, checkpoint_path, owner, token, agent=None, *, career_roo
                     app.state.career = CareerService(repo, execution, career_root, **(career_options or {}))
                     from .knowledge import KnowledgeService
                     app.state.knowledge = KnowledgeService(db_path, owner, career_root,
-                        authorization=app.state.career.auth, client_factory=app.state.career.client_factory)
+                        authorization=app.state.career.auth, client_factory=app.state.career.client_factory,
+                        cache=redis_svc)
                     app.state.career.knowledge = app.state.knowledge
                     await app.state.knowledge.warmup()
                     from .note_subscriptions import NoteSubscriptions
@@ -50,7 +54,8 @@ def create_app(db_path, checkpoint_path, owner, token, agent=None, *, career_roo
                 app.state.workbench = WorkbenchWorkflow(repo, execution, saver,
                     career=getattr(app.state, "career", None), token=token,
                     notes=getattr(app.state, "note_subscriptions", None),
-                    mode="user" if career_root is not None else "demo")
+                    mode="user" if career_root is not None else "demo",
+                    redis_service=redis_svc)
                 from .comprehensive_graph import ComprehensiveInterviewWorkflow
                 app.state.comprehensive = ComprehensiveInterviewWorkflow(
                     repo,
@@ -58,6 +63,7 @@ def create_app(db_path, checkpoint_path, owner, token, agent=None, *, career_roo
                     saver,
                     knowledge=getattr(app.state, "knowledge", None),
                     notes=getattr(app.state, "note_subscriptions", None),
+                    redis_service=redis_svc,
                 )
                 if getattr(execution, "managed", False):
                     execution.is_busy = lambda: any(not task.done() for task in list(app.state.workbench.tasks.values())) or any(
@@ -128,8 +134,11 @@ def create_app(db_path, checkpoint_path, owner, token, agent=None, *, career_roo
 
     @app.get("/health")
     async def health():
+        agent_obj = app.state.workflow.agent
+        kv_stats = agent_obj.cache_stats() if callable(getattr(agent_obj, "cache_stats", None)) else app.state.redis.get_kv_metrics()
         return {"status": "ok", "scope": "local_single_owner_prototype", "orchestrator": "python-langgraph",
-                "model_executor": "python-httpx", "generation": app.state.workflow.agent.generation}
+                "model_executor": "python-httpx", "generation": agent_obj.generation,
+                "kv_cache": kv_stats, "redis": app.state.redis.health()}
 
     @app.get("/v1/materials")
     async def materials():

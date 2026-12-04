@@ -230,10 +230,13 @@ class ModelAdapterTests(unittest.IsolatedAsyncioTestCase):
             payload = json.loads(request.content)
             requests.append(payload)
             self.assertEqual(payload["response_format"], {"type": "json_object"})
-            schema = next(m["content"] for m in payload["messages"] if m["content"].startswith("精确输出 Schema"))
+            self.assertEqual(payload["messages"][0]["role"], "system")
+            self.assertIn("精确输出 Schema", payload["messages"][0]["content"])
+            schema = payload["messages"][0]["content"].split("精确输出 Schema", 1)[1]
             self.assertIn('"questions"', schema)
             self.assertNotIn('"brief_id"', schema)
             self.assertNotIn('"sections"', schema)
+            self.assertNotIn("精确输出 Schema", payload["messages"][1]["content"])
             value = {"questions": draft["questions"][:-1] + [draft["questions"][0]]} if len(requests) == 1 else draft
             return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
                 "content": json.dumps(value, ensure_ascii=False)}}]})
@@ -249,6 +252,28 @@ class ModelAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["overflow_questions"][0]["is_overflow"])
             self.assertEqual(len(requests), 2)
             self.assertIn("blueprint_question_coverage", requests[1]["messages"][-1]["content"])
+        finally:
+            await adapter.close()
+
+    async def test_workbench_decision_schema_distinguishes_waiting_from_a_final_reply(self):
+        requests = []
+        decision = {"action": "ask", "message": "你想申请哪类岗位？", "arguments": {}}
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps({"decision": decision})}}]})
+
+        adapter = await ModelAdapter(ENV, transport=httpx.MockTransport(handler)).start()
+        try:
+            result = await adapter.decide("workbench_decide", {
+                "messages": [{"role": "user", "text": "先问我一个问题，等我回答再继续。"}]})
+            self.assertEqual(result, decision)
+            variants = requests[0]["response_format"]["json_schema"]["schema"]["$defs"]
+            ask = variants["Workbench_ask"]["properties"]["action"].get("description", "")
+            reply = variants["Workbench_reply"]["properties"]["action"].get("description", "")
+            self.assertIn("等待用户回答", ask)
+            self.assertIn("无需用户回答", reply)
         finally:
             await adapter.close()
 
@@ -387,8 +412,11 @@ class ModelAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(requests[0]["response_format"]["type"], "json_schema")
             self.assertEqual(requests[1]["response_format"]["type"], "json_object")
             self.assertNotIn("tools", requests[1])
-            self.assertIn("精确输出 Schema", requests[1]["messages"][-1]["content"])
-            self.assertIn('"job_id"', requests[1]["messages"][-1]["content"])
+            # 静态 Schema 前置至 system 前缀（messages[0]），严禁追加到动态 user 输入之后破坏 KV-Cache
+            self.assertEqual(requests[1]["messages"][0]["role"], "system")
+            self.assertIn("精确输出 Schema", requests[1]["messages"][0]["content"])
+            self.assertIn('"job_id"', requests[1]["messages"][0]["content"])
+            self.assertNotIn("精确输出 Schema", requests[1]["messages"][1]["content"])
             # The 400 fallback is not a validation repair: no repair message is appended.
             self.assertNotIn("上次响应未通过校验",
                              json.dumps(requests[1]["messages"], ensure_ascii=False))
@@ -397,7 +425,8 @@ class ModelAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await adapter.decide("workbench_recommend", {"candidates": [{"id": "job1"}]}), valid)
             self.assertEqual(len(requests), 3)
             self.assertEqual(requests[2]["response_format"]["type"], "json_object")
-            self.assertIn("精确输出 Schema", requests[2]["messages"][-1]["content"])
+            self.assertIn("精确输出 Schema", requests[2]["messages"][0]["content"])
+            self.assertEqual(requests[1]["messages"][0]["content"], requests[2]["messages"][0]["content"])
         finally:
             await adapter.close()
 

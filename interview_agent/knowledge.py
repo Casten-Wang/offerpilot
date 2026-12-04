@@ -56,7 +56,7 @@ def coverage(entries, inventory_complete):
 
 
 class KnowledgeService:
-    def __init__(self, business_db, owner, root, *, authorization=None, client_factory=None):
+    def __init__(self, business_db, owner, root, *, authorization=None, client_factory=None, cache=None):
         self.business_db, self.owner, self.root = Path(business_db), owner, Path(root)
         self.directory = self.root / "knowledge" / identity("owner_", owner)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -64,6 +64,7 @@ class KnowledgeService:
         self.auth = authorization or GitHubAuthorization(root)
         self.owns_auth = authorization is None
         self.client_factory = client_factory or (lambda: GitHubClient(token=self.auth.token()))
+        self.cache = cache
         self.tasks = {}
         self.semaphore = asyncio.Semaphore(1)
         self.stopped = threading.Event()
@@ -309,13 +310,32 @@ class KnowledgeService:
         terms = tokens(query)[:128]
         if not terms:
             raise ValueError("No searchable terms")
+        started = time.perf_counter()
+        cache_key = None
+        if self.cache is not None:
+            try:
+                cache_key = self.cache.kb_search_key(self.owner, ids, query, limit, source_kind)
+                cached = self.cache.cache_get_json(cache_key)
+                if isinstance(cached, dict) and isinstance(cached.get("items"), list):
+                    return {
+                        "items": cached["items"],
+                        "snapshot_ids": ids,
+                        "search_ms": round((time.perf_counter() - started) * 1000, 2),
+                        "cache_hit": True,
+                    }
+            except Exception:
+                cache_key = None
         expression = " OR ".join('"' + t + '"' for t in terms)
         placeholders = ",".join("?" for _ in ids)
-        started = time.perf_counter()
         with self.connection() as db:
             rows = db.execute(f"""SELECT chunks.payload,bm25(search) FROM search JOIN chunks ON chunks.id=search.rowid
                 WHERE search MATCH ? AND chunks.snapshot IN ({placeholders})
                 AND (? IS NULL OR json_extract(chunks.payload,'$.source_kind')=?)
                 ORDER BY bm25(search),chunks.id LIMIT ?""", (expression, *ids, source_kind, source_kind, limit)).fetchall()
-        return {"items": [{**json.loads(r[0]), "score": -r[1]} for r in rows],
-                "snapshot_ids": ids, "search_ms": round((time.perf_counter() - started) * 1000, 2)}
+        items = [{**json.loads(r[0]), "score": -r[1]} for r in rows]
+        if cache_key is not None and self.cache is not None:
+            try:
+                self.cache.cache_set_json(cache_key, {"items": items}, ttl=1800)
+            except Exception:
+                pass
+        return {"items": items, "snapshot_ids": ids, "search_ms": round((time.perf_counter() - started) * 1000, 2)}

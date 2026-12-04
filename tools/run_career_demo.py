@@ -2,6 +2,7 @@
 
 import argparse
 import getpass
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -23,6 +24,8 @@ def main():
                              "no platform automation, model key only from OFFERPILOT_MODEL_* variables")
     parser.add_argument("--langsmith-project", default="offerpilot-local", help="LangSmith project name")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.WARNING)
+    logging.getLogger("offerpilot.intent").setLevel(logging.INFO)
     if args.deploy:
         os.environ["OFFERPILOT_DEPLOY"] = "1"
     if not (args.engine_root / "interview_agent/api.py").is_file():

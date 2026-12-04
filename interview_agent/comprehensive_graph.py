@@ -52,6 +52,7 @@ from .comprehensive_policy import (
     wrap_untrusted_data,
 )
 from .model_adapter import ModelError
+from .redis_store import IdempotencyConflictError
 
 
 class ComprehensiveState(TypedDict, total=False):
@@ -90,6 +91,7 @@ class ComprehensiveInterviewWorkflow:
         notes: Any = None,
         records: CareerRecords | None = None,
         clock: Callable[[], float] | None = None,
+        redis_service: Any = None,
     ) -> None:
         self.repo = repo
         self.agent = agent
@@ -99,6 +101,7 @@ class ComprehensiveInterviewWorkflow:
         self.records = records or CareerRecords(repo.store.db_path, repo.owner)
         self.assembler = BriefAssembler(repo, knowledge=knowledge, notes=notes, records=self.records)
         self.clock = clock or time.monotonic
+        self.redis = redis_service
         self._locks: dict[str, asyncio.Lock] = {}
         # 仅在当前 SSE 请求存活期间透传流式 token，绝不写入 checkpoint
         self._stream_sinks: dict[tuple[str, str], Callable[[str], Awaitable[None]]] = {}
@@ -801,6 +804,11 @@ class ComprehensiveInterviewWorkflow:
         return self._public_view(snapshot.values["data"])
 
     async def turn(self, session_id: str, req: ComprehensiveTurn) -> dict[str, Any]:
+        req_dump = req.model_dump()
+        req_hash = None
+        if self.redis is not None:
+            import hashlib
+            req_hash = hashlib.sha256(json.dumps(req_dump, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         async with self._lock_for(session_id):
             config = self._config(session_id)
             snapshot = await self.graph.aget_state(config)
@@ -808,17 +816,30 @@ class ComprehensiveInterviewWorkflow:
                 raise NotFoundError(f"Comprehensive interview session not found: {session_id}")
             data = snapshot.values["data"]
 
+            if self.redis is not None and req_hash is not None:
+                try:
+                    hit = self.redis.check_idempotency(self.repo.owner, "ci_turn", session_id, req.event_id, req_hash)
+                    if hit is not None:
+                        return self._public_view(data)
+                except IdempotencyConflictError:
+                    raise ConflictError("An event ID cannot change its payload") from None
+
             cached = data.get("processed_events", {}).get(req.event_id)
             if cached:
-                if cached["request"] != req.model_dump():
+                if cached["request"] != req_dump:
                     raise ConflictError("An event ID cannot change its payload")
                 return self._public_view(data)
 
             if data["status"] in {"completed", "early_terminated"}:
                 raise ConflictError("Interview session is already finalized")
 
-            await self.graph.ainvoke(Command(resume={"kind": "turn", "payload": req.model_dump()}), config)
+            await self.graph.ainvoke(Command(resume={"kind": "turn", "payload": req_dump}), config)
             after = await self.graph.aget_state(config)
+            if self.redis is not None and req_hash is not None:
+                try:
+                    self.redis.record_idempotency(self.repo.owner, "ci_turn", session_id, req.event_id, req_hash)
+                except Exception:
+                    pass
             return self._public_view(after.values["data"])
 
     async def finish(self, session_id: str, *, early: bool = False) -> dict[str, Any]:

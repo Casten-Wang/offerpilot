@@ -6,6 +6,8 @@
   const labels = {idle:'准备开始',queued:'准备中',running:'处理中',committing:'正在保存',waiting_input:'需要补充信息',waiting_approval:'待你确认',completed:'已完成',failed:'处理失败',stopping:'正在停止',stopped:'已停止'};
   const conversationLabel = value => window.OfferPilotWorkbench?.taskStatus(value) || labels[value?.status] || '准备开始';
   function friendlyText(text) {
+    const legacyFailure=typeof text==='string' && text.match(/^草稿的语义核对未通过，原草稿保留[：:]\s*([\s\S]*)$/);
+    if(legacyFailure && !/[\p{L}]{2}/u.test(legacyFailure[1]))return '事实核对未通过。本次未生成新草稿。\n原核对记录没有可读的具体原因，请对照已确认经历重新核对。';
     if(text==='所选项目表述已确认并冻结，可继续生成申请草稿。')return '这些经历已确认并保存，可以用来生成简历和招呼语。';
     if(text==='正在依据原文整理项目背景、本人职责与简历表述')return '正在整理项目背景和你实际做过的工作';
     return text;
@@ -166,7 +168,7 @@
     if(current?.progress?.draft_check_failed===false)return '';
     const last=[...(current?.messages || [])].reverse().find(message=>message.role==='assistant');
     const text=String(friendlyText(last?.text) || '');
-    return /草稿的语义核对未通过|语义核对未通过/.test(text)?text:'';
+    return /^(?:事实核对未通过|(?:草稿的)?语义核对未通过)/.test(text)?text:'';
   }
   function renderGuidance() {
     const box=$('guidance'),failure=current?.messages?.length&&!current.progress?.comprehensive_session_id&&!active()?semanticFailureMessage():'';
@@ -174,13 +176,12 @@
     if(failure){
       box.hidden=false;box.setAttribute('role','alert');
       const head=node('div',undefined,'wa-guidance-head');head.append(node('strong','生成被事实校验拦下'));
-      const detail=failure.match(/原草稿保留[：:]\s*([\s\S]+)/)?.[1]?.trim() || '有表述无法由已确认经历直接支持。';
-      const target=/招呼语/.test(detail)?'招呼语':'未通过核验的草稿';
-      const prompt=`请只修改${target}中这次校验指出的问题：${detail}。只使用当前岗位和已确认经历能够直接支持的事实，删除或改写无依据的项目、场景或职责描述；修改后重新运行语义核对。原草稿保持不变，不要保存或同步。`;
+      const detail=failure.replace(/^(?:事实核对未通过。[^\n]*\n|(?:草稿的)?语义核对未通过，原草稿保留[：:]\s*)/,'');
+      const prompt='请根据上一次事实核对结果，只使用已确认经历重新生成申请草稿，并重新核对。';
       const actions=node('div',undefined,'wa-guidance-actions');
       actions.append(guideButton({label:'按已确认事实重写并复核',kind:'prompt',text:prompt,primary:true}));
       actions.append(guideButton({label:'查看原草稿与事实依据',kind:'sources'}));
-      box.append(head,node('p','原草稿已保留；本次没有生成新版本，也没有保存或同步。','wa-guidance-note'),node('p',`校验指出：${detail}`,'wa-guidance-detail'),actions);
+      box.append(head,node('p',current.artifacts?.length?'已有草稿可继续查看。':'本次没有生成草稿。','wa-guidance-note'),node('p',detail,'wa-guidance-detail'),actions);
       return;
     }
     box.removeAttribute('role');

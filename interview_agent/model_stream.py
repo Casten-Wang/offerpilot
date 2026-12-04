@@ -14,6 +14,8 @@ def public_text(stage, raw):
     if stage == "ci_next_move":
         prompt = value.get("interviewer_prompt")
         return prompt if isinstance(prompt, str) else ""
+    if stage == "workbench_jd_summary":
+        return value.get("message") if isinstance(value.get("message"), str) else ""
     if stage == "workbench_decide":
         decision = value.get("decision")
         if not isinstance(decision, dict) or decision.get("action") not in {"ask", "reply"}:
@@ -38,6 +40,7 @@ async def read_completion(client, url, payload, stage, on_text):
         if response.status_code != 200:
             return response.status_code, None
         content, calls, finish, previous = "", {}, None, ""
+        usage = None
         lines = []
         async for line in response.aiter_lines():
             if line.startswith("data:"):
@@ -49,6 +52,8 @@ async def read_completion(client, url, payload, stage, on_text):
             if raw == "[DONE]":
                 break
             packet = json.loads(raw)
+            if isinstance(packet.get("usage"), dict) and packet["usage"]:
+                usage = packet["usage"]
             choices = packet.get("choices", [])
             if not choices:
                 continue  # Optional final usage frame.
@@ -83,4 +88,7 @@ async def read_completion(client, url, payload, stage, on_text):
         message = {"content": content}
         if calls:
             message["tool_calls"] = [calls[key] for key in sorted(calls)]
-        return 200, {"choices": [{"finish_reason": finish, "message": message}]}
+        envelope = {"choices": [{"finish_reason": finish, "message": message}]}
+        if usage is not None:
+            envelope["usage"] = usage
+        return 200, envelope

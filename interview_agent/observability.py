@@ -91,15 +91,25 @@ class AgentTrace:
             except Exception:
                 self.run = None
 
-    async def finish(self, output: Any = None, error: BaseException | None = None) -> None:
-        await asyncio.to_thread(self.langfuse.finish, output, error)
+    async def finish(
+        self,
+        output: Any = None,
+        error: BaseException | None = None,
+        cache_metrics: dict[str, Any] | None = None,
+    ) -> None:
+        await asyncio.to_thread(self.langfuse.finish, output, error, cache_metrics)
         if self.run is None:
             return
         try:
             if error is not None:
                 self.run.end(error=_safe_error(error))
             else:
-                self.run.end(outputs=_trace_value(output, "output"))
+                from .kv_cache import sanitize_telemetry_metrics
+                payload = _trace_value(output, "output")
+                safe_cache = sanitize_telemetry_metrics(cache_metrics)
+                if safe_cache:
+                    payload["kv_cache"] = safe_cache
+                self.run.end(outputs=payload)
             await asyncio.to_thread(self.run.patch)
         except Exception:
             # Observability is best-effort and must never change product behavior.

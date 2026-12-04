@@ -238,7 +238,7 @@ class CareerService:
             self.records.put("binding", material_id, {"project_id": project_id, "material_id": material_id})
         return {"material_id": material_id}
 
-    def draft(self, data):
+    def draft(self, data, *, allow_unnamed=False):
         session_id = data.get("session_id")
         if data.get("material_id"):
             material_id = bounded(data["material_id"], "material", 100)
@@ -262,9 +262,9 @@ class CareerService:
         profile = data.get("profile")
         if not isinstance(profile, dict) or profile.get("truth_confirmed") is not True:
             raise ValueError("Confirm profile facts before creating resume")
-        basic = profile.get("basic", {})
-        name = bounded(basic.get("name"), "candidate name", 100)
-        lines = [f"# {name}", ""]
+        basic = profile.get("basic") or {}
+        name = bounded(basic.get("name") or "", "candidate name", 100, required=not allow_unnamed)
+        lines = [f"# {name or '简历'}", ""]
         contacts = [str(basic.get(k) or "").strip() for k in ("phone", "email", "city")]
         if basic.get("wechat"):
             contacts.append("微信：" + str(basic["wechat"]).strip())
@@ -335,6 +335,9 @@ class CareerService:
                  "generation_basis": "source_evidence_and_user_confirmed_facts", "is_demo": False}
         if material.get("source_type") == "manual":
             value.update(source_type="manual", generation_basis="user_supplied_material_and_confirmed_facts")
+        if not name:
+            # Only the workbench preview consumes this unsigned rendering.
+            return value
         draft_id = digest(value, "draft_")
         value["draft_id"] = draft_id
         return self.records.put("draft", draft_id, value)

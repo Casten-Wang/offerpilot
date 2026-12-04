@@ -735,10 +735,18 @@ def build_sliding_window_context(
     timer_state: dict[str, Any],
     now: float,
     window_turns: int = 6,
+    cache_stride: int = 4,
 ) -> dict[str, Any]:
-    """构造有界滑动窗口上下文：静态 Brief 摘要 + 已完成板块摘要 + 最近 N 轮 + Top-3 检索证据。"""
+    """构造 KV-Cache 友好的分片滑动窗口上下文。
+
+    1. 静态 Brief / JD / Claims / 外部参考置于最前，易变计时与题位状态置于末尾；
+    2. recent_turns 使用 Cache-Aligned 分片窗口（步长 cache_stride），避免每轮淘汰首条击穿前缀缓存。
+    """
+    from .kv_cache import compute_epoch_window
+
+    start_idx = compute_epoch_window(len(turns), window_turns=window_turns, cache_stride=cache_stride)
     recent = []
-    for item in turns[-window_turns:]:
+    for item in turns[start_idx:]:
         role = item.get("role", "user")
         content = str(item.get("text", "") or "")
         recent.append(
@@ -776,15 +784,6 @@ def build_sliding_window_context(
 
     return {
         "rules_text": build_rules_text(brief),
-        "session": {
-            "session_id": brief.session_id,
-            "role_family": brief.role_family,
-            "round": brief.round,
-            "duration_minutes": brief.duration_minutes,
-            "active_elapsed_seconds": get_active_elapsed_seconds(timer_state, now),
-            "remaining_seconds": get_remaining_seconds(timer_state, now),
-            "enter_qa_window": should_enter_candidate_qa(timer_state, brief.duration_minutes, now),
-        },
         "job_summary": {
             "company": brief.job.company,
             "role": brief.job.role,
@@ -803,6 +802,16 @@ def build_sliding_window_context(
         ],
         "source_conflicts": [c.model_dump() for c in brief.source_conflicts[:4]],
         "completed_section_summaries": copy.deepcopy(section_summaries),
+        "recent_turns": recent,
+        "session": {
+            "session_id": brief.session_id,
+            "role_family": brief.role_family,
+            "round": brief.round,
+            "duration_minutes": brief.duration_minutes,
+            "active_elapsed_seconds": get_active_elapsed_seconds(timer_state, now),
+            "remaining_seconds": get_remaining_seconds(timer_state, now),
+            "enter_qa_window": should_enter_candidate_qa(timer_state, brief.duration_minutes, now),
+        },
         "current_section": sec.model_dump() if sec else {"section_id": current_question.section_id},
         "current_question": current_question.model_dump(),
         "current_question_state": {
@@ -811,7 +820,6 @@ def build_sliding_window_context(
             "used_scaffold": bool(q_state.get("used_scaffold", False)),
             "max_followups": sec.max_followups if sec else 2,
         },
-        "recent_turns": recent,
         "retrieved_evidence": evidence_top3,
     }
 

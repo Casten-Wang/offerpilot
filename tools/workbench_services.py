@@ -142,6 +142,15 @@ class ConfigurableModel:
     async def decide_stream(self, stage, value, on_text):
         return await self.decide(stage, value, on_text=on_text)
 
+    def cache_stats(self):
+        if self.delegate is not None and hasattr(self.delegate, "cache_stats"):
+            return self.delegate.cache_stats()
+        return {"mode": "unconfigured", "total": {"calls": 0}, "by_stage": {}}
+
+    @property
+    def last_cache_metrics(self):
+        return getattr(self.delegate, "last_cache_metrics", None)
+
     async def close(self):
         if self.monitor:
             self.monitor.cancel()

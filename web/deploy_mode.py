@@ -138,17 +138,44 @@ def uses_model(path: str, payload: dict[str, Any] | None = None) -> bool:
 
 
 class RateLimiter:
-    """固定窗口计数；进程内、够用即可。"""
+    """固定窗口限流：默认进程内计数；配置 OFFERPILOT_REDIS_URL 或注入 redis_service 时自动使用 Redis 原子限流。"""
 
     def __init__(self, per_client: int = PER_CLIENT_LIMIT, total: int = GLOBAL_LIMIT,
-                 window: int = WINDOW_SECONDS, clock=time.monotonic) -> None:
+                 window: int = WINDOW_SECONDS, clock=time.monotonic, *, redis_service: Any = None) -> None:
         self.per_client, self.total, self.window, self.clock = per_client, total, window, clock
         self._lock = threading.Lock()
         self._start = clock()
         self._counts: dict[str, int] = {}
         self._all = 0
+        self._redis = redis_service
+        self._auto_redis = redis_service is None and clock is time.monotonic
+
+    def _resolve_redis(self) -> Any:
+        if self._redis is not None:
+            return self._redis
+        if not self._auto_redis or not (os.environ.get("OFFERPILOT_REDIS_URL") or "").strip():
+            return None
+        try:
+            from interview_agent.redis_store import get_redis_service
+            self._redis = get_redis_service()
+            return self._redis
+        except Exception:
+            return None
 
     def allow(self, client: str) -> bool:
+        redis_svc = self._resolve_redis()
+        if redis_svc is not None:
+            try:
+                return bool(
+                    redis_svc.rate_limit_allow(
+                        client,
+                        per_client=self.per_client,
+                        total=self.total,
+                        window_seconds=self.window,
+                    )
+                )
+            except Exception:
+                pass
         with self._lock:
             now = self.clock()
             if now - self._start >= self.window:

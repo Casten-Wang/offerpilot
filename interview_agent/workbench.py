@@ -12,6 +12,7 @@ import uuid
 from urllib.parse import urlsplit
 
 import httpx
+from pydantic import ValidationError
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from typing import TypedDict
@@ -19,9 +20,14 @@ from typing import TypedDict
 from interview_hub.career_store import CareerRecords
 from interview_hub.store import ConflictError, NotFoundError
 from .career import digest
+from .langfuse_monitor import trace_workbench_run
 from .model_adapter import ModelError
-from .workbench_contracts import INPUTS, Decision, Recommendations, ApplicationDraft, DraftReview, Attachment
+from .workbench_contracts import (
+    INPUTS, Decision, Recommendations, ApplicationDraft, DraftReview, DraftReviewReason,
+    Attachment, ProjectScenarioEvidence, ToolReflection, WritePrecheck,
+)
 from .workbench_catalog import BUSINESS_TOOLS, CAPABILITIES
+from .workbench_routing import RoutingContext, collection_keywords, observe_shadow, rule_decision, shadow_candidate, split_message
 
 
 def now():
@@ -30,6 +36,30 @@ def now():
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def delivered_draft(data):
+    return next((o["result"] for o in reversed(data.get("observations", []))
+                 if o["tool"] in {"draft_application", "revise_application"} and o["result"].get("artifacts")), None)
+
+
+def readable_reason(text):
+    text = text.strip().lstrip("> ").strip()
+    if text.startswith(("{", "[", "```")) or text.casefold() in {"null", "none", "n/a", "unknown"}:
+        return ""
+    return text if re.search(r"[\u3400-\u9fff]{2}|[a-zA-Z]{2,}\s+[a-zA-Z]{2,}", text) else ""
+
+
+def job_scenario_in_experience(text, support, jd):
+    for clause in re.split(r"[，,。；;！？\n]", text):
+        for match in re.finditer(r"(?:围绕|面向|针对|在)(.{2,36}?)场景(?:中|下)?(?:开展|完成|实现|执行|积累)"
+                                 r"|(实习|兼职|全职|任职)(?:经历|期间)", clause):
+            scenario = (match[1] or match[2]).removesuffix("的").strip()
+            if scenario and scenario in jd and scenario not in support and not re.search(
+                r"希望|期待|意向|计划|将来|岗位要求|职位要求", clause[:match.start()]
+            ):
+                return match[0]
+    return None
 
 
 def redact(value):
@@ -53,10 +83,84 @@ class GraphState(TypedDict, total=False):
     route: str
 
 
+def draft_issue(section, problem, message, *, excerpt="", claim_ids=None, detail="", revisable=True):
+    """事实核对的结构化结论：message 面向用户，其余字段供改稿闭环使用。"""
+    return {"section": section, "problem": problem, "message": message, "excerpt": excerpt,
+            "claim_ids": list(claim_ids or []), "detail": detail, "revisable": revisable}
+
+
+# 每类问题给生成模型的修改指引；只允许收紧表述，绝不鼓励补充新事实。
+_REVISION_GUIDANCE = {
+    "unknown_claim": "只能引用 confirmed_claims 中真实存在的 claim_id，并让正文只写该 claim 能支持的内容。",
+    "unsupported_number": "删除所引经历原文中没有的数字；需要量化时只能使用原文已有的数字。",
+    "contact_info": "删除联系方式、链接、账号等敏感信息，只保留专业事实。",
+    "role_inflation": "不要使用“主导、独立、牵头”等超出原文的职责表述，按所引经历原句描述实际分工。",
+    "job_scenario": "该场景只出现在岗位要求中，不能写成个人项目的业务场景；改用所引经历原句能证明的场景，或直接删掉场景描述。",
+    "job_only": "该表述只能由岗位要求推出，不能作为个人经历；删掉或改回所引经历原句。",
+    "unsupported": "该表述缺少所引经历支持；删掉无依据的部分，或直接使用所引经历原句。",
+    "uncertain": "该表述无法由所引经历确认；收紧为原句能明确证明的内容。",
+    "job_mismatch": "招呼语中关于岗位的描述必须与岗位原文一致；删掉或改写与岗位原文不符的部分。",
+    "unverified_excerpt": "核对器无法确认该表述；改为所引经历原句的等义表达。",
+}
+
+
+def revision_guidance(issue):
+    """把核对结论转成改稿反馈；只包含草稿片段与修改方向，不含新事实。"""
+    return {"section": issue["section"], "problem": issue["problem"], "excerpt": issue["excerpt"],
+            "claim_ids": issue["claim_ids"], "reviewer_note": issue["detail"][:300],
+            "guidance": _REVISION_GUIDANCE.get(issue["problem"], "逐条对照 confirmed_claims 收紧表述，无法佐证的内容改回原句。")}
+
+
+MAX_SESSION_LESSONS = 8
+_DEFER_WRITE = re.compile(
+    r"(?:先别|暂不|暂时不要|先不要|不要|别)(?:直接)?(?:帮我)?(?:执行|提交|录入|导入|加入|入队|生成|收藏|订阅|导出|保存|停止|发送|开始)"
+)
+
+
+def sanitize_lesson_text(text):
+    """清洗并脱敏单条会话经验，控制长度且不携带联系方式、凭据或换行噪声。"""
+    cleaned = redact(re.sub(r"\s+", " ", str(text or "")).strip())
+    return cleaned[:160]
+
+
+def draft_lesson_summary(issue):
+    """将草稿核对问题提炼为可跨轮复用的脱敏避坑提醒（不回灌原文或 JD 文本）。"""
+    guidance = _REVISION_GUIDANCE.get(issue["problem"], "")
+    if not guidance:
+        return ""
+    section = issue["section"] or "草稿"
+    return sanitize_lesson_text(f"{section}曾触发 {issue['problem']}：{guidance}")
+
+
+def record_lesson(data, *, source, action, problem, lesson):
+    """把脱敏后的经验沉淀进会话状态（去重、有界滑动，未满上限时严格尾部追加以复用 KV-Cache）。"""
+    cleaned = sanitize_lesson_text(lesson)
+    if not cleaned:
+        return False
+    entry = {"source": source, "action": action, "problem": problem, "lesson": cleaned}
+    lessons = data.setdefault("lessons", [])
+    if entry in lessons:
+        return False
+    lessons.append(entry)
+    if len(lessons) > MAX_SESSION_LESSONS:
+        data["lessons"] = lessons[-MAX_SESSION_LESSONS:]
+    return True
+
+
 class WorkbenchWorkflow:
-    def __init__(self, repo, agent, saver, *, career=None, token="", mode="demo", notes=None):
+    def __init__(self, repo, agent, saver, *, career=None, token="", mode="demo", notes=None, redis_service=None,
+                 draft_revisions=1, tool_reflections=1, write_precheck=None, session_lessons=True):
         self.repo, self.agent, self.career, self.token, self.mode = repo, agent, career, token, mode
         self.notes = notes
+        self.redis = redis_service
+        # 事实核对未通过时，按结构化核对意见自动改稿的最大次数（0 表示关闭改稿闭环）
+        self.draft_revisions = max(0, int(draft_revisions))
+        # 可恢复工具失败时，每轮最多触发的反思步次数（0 表示关闭；受原有 12 步上限约束）
+        self.tool_reflections = max(0, int(tool_reflections))
+        # 写类业务工具的模型级轻量自审：None 表示按环境/真实模型自动启用，True/False 为显式开关
+        self._write_precheck = write_precheck
+        # 会话级脱敏经验记录开关
+        self.session_lessons_enabled = bool(session_lessons)
         self.records = CareerRecords(repo.store.db_path, repo.owner)
         self.tasks, self.locks = {}, {}
         self.live_text, self.signals, self.versions = {}, {}, {}
@@ -88,6 +192,12 @@ class WorkbenchWorkflow:
         data["updated_at"] = now()
         self.records.put("wb_conversation", data["id"], data, replace=True)
         self.versions[data["id"]] = self.versions.get(data["id"], 0) + 1
+        if self.redis is not None:
+            try:
+                self.redis.bump_version(self.repo.owner, data["id"])
+                self.redis.publish_event(self.repo.owner, data["id"], {"type": "update", "cursor": len(data.get("events", []))})
+            except Exception:
+                pass
         self.notify(data["id"])
 
     def notify(self, sid):
@@ -97,17 +207,28 @@ class WorkbenchWorkflow:
     def text_callback(self, data, stage):
         sid, run_id, message_id = data["id"], data["run_id"], "text_" + uuid.uuid4().hex
         async def receive(text):
-            self.live_text[sid] = {"id": message_id, "run_id": run_id, "stage": stage, "text": redact(text)}
+            payload = {"id": message_id, "run_id": run_id, "stage": stage, "text": redact(text)}
+            self.live_text[sid] = payload
+            if self.redis is not None:
+                try:
+                    self.redis.set_live_text(self.repo.owner, sid, payload)
+                except Exception:
+                    pass
             self.notify(sid)
         return receive
 
     async def model_decide(self, stage, value, data):
-        if hasattr(self.agent, "decide_stream"):
+        if hasattr(self.agent, "decide_stream") and not (stage == "workbench_decide" and delivered_draft(data)):
             return await self.agent.decide_stream(stage, value, self.text_callback(data, stage))
         return await self.agent.decide(stage, value)
 
     def preserve_partial(self, data, state):
         partial = self.live_text.pop(data["id"], None)
+        if self.redis is not None:
+            try:
+                self.redis.set_live_text(self.repo.owner, data["id"], None)
+            except Exception:
+                pass
         if partial and partial["text"]:
             data["messages"].append({"role": "assistant", "text": partial["text"], "state": state})
 
@@ -189,7 +310,8 @@ class WorkbenchWorkflow:
         saved_versions = [v for v in data.get("saved_versions", []) if v.get("artifact_id") in matching_resumes]
         sent = bool(job and job["id"] in source.get("sent_job_ids", []))
         profile_confirmed = bool(profile.get("truth_confirmed"))
-        has_profile_name = bool((profile.get("basic") or {}).get("name"))
+        has_profile_name = bool(((profile.get("basic") or {}).get("name") or "").strip())
+        needs_profile_setup = not profile_confirmed or (not has_profile_name and not (job and material))
         job_count = int(source.get("job_count", len(source.get("jobs") or [])))
         material_count = len(materials)
         has_resume = "resume" in current_artifacts
@@ -211,8 +333,8 @@ class WorkbenchWorkflow:
             next_step = "围绕本次面经目标查看收藏正文或提炼问题"
         elif goal == "interview" or sent:
             next_step = "围绕当前岗位准备面试、练习或查看复盘"
-        elif not profile_confirmed or not has_profile_name:
-            next_step = "先导入简历或填写个人资料（至少填写真实姓名并确认）"
+        elif needs_profile_setup:
+            next_step = "先导入简历或填写个人资料，并确认资料真实性"
         elif job_count == 0:
             next_step = "还没有目标岗位，可直接在对话中粘贴 JD 录入，或打开平台采集向导"
         elif not job and data.get("recommendations"):
@@ -230,6 +352,7 @@ class WorkbenchWorkflow:
         return {
             "profile_confirmed": profile_confirmed,
             "has_profile_name": has_profile_name,
+            "needs_profile_setup": needs_profile_setup,
             "job_count": job_count,
             "selected_job": bool(job),
             "job_title": (job or {}).get("title") or "",
@@ -255,8 +378,9 @@ class WorkbenchWorkflow:
 
     @staticmethod
     def task_goal(data):
-        goal = next((m["text"] for m in data.get("messages", []) if m["role"] == "user"
-                     and not m["text"].startswith("补充材料：")), data.get("title", "")).strip()
+        first = next((m for m in data.get("messages", []) if m["role"] == "user"
+                      and not m["text"].startswith("补充材料：")), {})
+        goal, _ = split_message(first.get("text", data.get("title", "")), first.get("reference_material"))
         application = re.search(r"找岗位|搜岗位|推荐.{0,8}岗位|筛选岗位|投递|申请材料|准备申请|招呼语|定制简历", goal)
         if (not application or goal.startswith(("只", "仅", "/面经"))) and re.search(r"面经|小红书.{0,8}笔记", goal):
             return "notes"
@@ -299,7 +423,7 @@ class WorkbenchWorkflow:
                 guide("guide_interview", f"为{role}准备面试", "capability", capability="interview", interview_kind="comprehensive"),
                 guide("guide_interview_questions", "准备面试题单", "capability", capability="worksheet"),
             ]
-        elif not progress["profile_confirmed"] or not progress["has_profile_name"]:
+        elif progress["needs_profile_setup"]:
             actions = [guide("guide_profile_import", "上传简历自动提取资料", "capability", capability="profile_import"),
                        guide("guide_profile_form", "手动填写并确认资料", "capability", capability="profile")]
         elif progress["job_count"] == 0:
@@ -359,6 +483,7 @@ class WorkbenchWorkflow:
         return {key: deepcopy(data.get(key)) for key in ("id", "title", "mode", "status", "run_id", "job_id",
             "material_id", "messages", "artifacts", "recommendations", "pending", "saved_versions",
             "error_code", "updated_at", "material_run", "resume_version_id", "interview_id", "business_results", "ui_actions")} | {"cursor": len(data["events"]),
+                "lessons": deepcopy(data.get("lessons") or []),
                 "materials": self.materials(public=True), "generation": self.agent.generation,
                 # 会话创建时的模型与当前设置不同：引擎不再接受新消息，前端据此改为新建会话。
                 "model_changed": bool(data.get("generation")) and data.get("generation") != self.agent.generation,
@@ -369,7 +494,7 @@ class WorkbenchWorkflow:
         data = {"id": "wb_" + uuid.uuid4().hex, "title": title, "mode": self.mode,
                 "status": "idle", "messages": [], "artifacts": [], "recommendations": [],
                 "pending": None, "saved_versions": [], "events": [], "processed": {}, "approvals": {},
-                "job_id": None, "material_id": None, "run_id": None, "source": {},
+                "job_id": None, "material_id": None, "run_id": None, "source": {}, "lessons": [],
                 "generation": self.agent.generation}
         self.put(data)
         return self.view(data)
@@ -392,6 +517,11 @@ class WorkbenchWorkflow:
             self.tasks.pop(sid, None)
             self.live_text.pop(sid, None)
             self.versions.pop(sid, None)
+            if self.redis is not None:
+                try:
+                    self.redis.set_live_text(self.repo.owner, sid, None)
+                except Exception:
+                    pass
             self.notify(sid)
 
     def overview(self):
@@ -484,6 +614,8 @@ class WorkbenchWorkflow:
         async with self.lock(sid):
             data = self.get(sid)
             payload = attachment.model_dump(exclude_none=True) if attachment else event.model_dump()
+            if not attachment and payload.get("reference_material") is None:
+                payload.pop("reference_material", None)  # Preserve existing event fingerprints.
             key, hashed = payload["event_id"], fingerprint(payload)
             old = data["processed"].get(key)
             if old:
@@ -516,7 +648,8 @@ class WorkbenchWorkflow:
             data["source"] = deepcopy(source)
             if not attachment:
                 links = data.setdefault("note_links", {})
-                for match in re.findall(r"https://[^\s<>\"'，。；、（）【】]+", event.text):
+                instruction, _ = split_message(event.text, event.reference_material)
+                for match in re.findall(r"https://[^\s<>\"'，。；、（）【】]+", instruction):
                     url = match.rstrip('.,;!?)')
                     host = urlsplit(url).hostname or ""
                     if host in {"xiaohongshu.com", "www.xiaohongshu.com", "xhslink.com", "www.xhslink.com"}:
@@ -534,7 +667,9 @@ class WorkbenchWorkflow:
                 data["approvals"][data["pending"]["id"]] = "invalidated"
                 if data.get("material_run", {}).get("status") == "waiting_approval":
                     data["material_run"].update(status="invalidated", message="要求已变化，请重新整理并核对。")
-            data.update(pending=None, status="queued", error_code=None, steps=0, observations=[], draft_check_binding="",
+            data.update(previous_status=data["status"], pending=None, status="queued", error_code=None, steps=0,
+                        reflections=0, observations=[], first_step_routing={}, draft_check_binding="",
+                        run_lessons=deepcopy(data.get("lessons") or []),
                         run_id="run_" + uuid.uuid4().hex, attachment=payload if attachment else None, business_calls={})
             if attachment:
                 data["material_attachment"] = deepcopy(payload)
@@ -542,7 +677,10 @@ class WorkbenchWorkflow:
                     "name": payload.get("name", ""), "role": payload.get("role", ""),
                     "status": "queued", "message": "材料已收到，等待整理。"}
             self.live_text.pop(sid, None)
-            data["messages"].append({"role": "user", "text": "补充材料：" + attachment.kind if attachment else event.text})
+            message = {"role": "user", "text": "补充材料：" + attachment.kind if attachment else event.text}
+            if not attachment and event.reference_material is not None:
+                message["reference_material"] = event.reference_material
+            data["messages"].append(message)
             data["processed"][key] = hashed
             self.emit(data, "queued", "任务已受理")
             self.put(data)
@@ -572,7 +710,8 @@ class WorkbenchWorkflow:
             config = self.config(data)
             snapshot = await self.graph.aget_state(config) if resume is not None else None
             value = None if snapshot and snapshot.next == ("commit",) else Command(resume=resume) if resume is not None else {"data": data}
-            await self.graph.ainvoke(value, config)
+            with trace_workbench_run():
+                await self.graph.ainvoke(value, config)
         except asyncio.CancelledError:
             data = self.get(sid)
             self.preserve_partial(data, "stopped")
@@ -667,6 +806,11 @@ class WorkbenchWorkflow:
 
     def finish(self, data, message, status="completed"):
         self.live_text.pop(data["id"], None)
+        if self.redis is not None:
+            try:
+                self.redis.set_live_text(self.repo.owner, data["id"], None)
+            except Exception:
+                pass
         data["status"] = status
         data["messages"].append({"role": "assistant", "text": redact(message)})
         self.emit(data, status, redact(message))
@@ -682,8 +826,12 @@ class WorkbenchWorkflow:
             return self.finish(data, "本轮已达到 12 次工具调用，已有结果保留；可继续任务。", "waiting_input")
         if data.get("attachment"):
             return {"data": data, "decision": {"action": "attachment", "arguments": {}}, "route": "execute"}
-        text = data["messages"][-1]["text"]
-        if text.strip().startswith("/面经"):
+        current = data["messages"][-1]
+        text = current["text"]
+        instruction, document = split_message(text, current.get("reference_material"))
+        context = RoutingContext(instruction, data.get("job_id"), data.get("material_id"), bool(document),
+                                 data.get("previous_status", "idle"), data.get("resume_version_id"), data.get("interview_id"))
+        if not document and "\n" not in text.strip() and instruction.startswith("/面经"):
             if self.mode != "user" or self.notes is None:
                 return self.finish(data, "面经收藏和订阅仅在我的 user 模式开放。", "waiting_input")
             try:
@@ -691,31 +839,224 @@ class WorkbenchWorkflow:
             except (ValueError, NotFoundError, ConflictError):
                 message = "面经操作未完成：请检查链接、周期（1至168小时）或编号；输入 /面经 查看用法。"
             return self.finish(data, message)
-        job, material = self.selected(data)
+        first_step = data["steps"] == 0
+        rule = rule_decision(context) if first_step else None
+        if first_step:
+            layer = "rule" if rule else "llm"
+            shadow = asyncio.get_running_loop().run_in_executor(None, shadow_candidate, context)
+        selected = "failed"
+        try:
+            decision = Decision.model_validate(rule or await self.language_decision(data, context, document)).model_dump(exclude_none=True)
+            if not context.permits_document_action(decision["action"]):
+                decision = {"action": "ask", "message": "你希望我重点解读这份资料的哪一部分？", "arguments": {}}
+            if decision["action"] == "collect_jobs":
+                args = decision["arguments"]
+                args["keywords"] = collection_keywords(context.instruction, args["keywords"])
+            selected = decision["action"]
+        finally:
+            if first_step:
+                shadow.add_done_callback(lambda result: observe_shadow(result, data["run_id"], layer, selected))
+        if first_step:
+            data["first_step_routing"] = {"layer": layer, "action": decision["action"]}
+        delivered = delivered_draft(data)
+        if delivered and decision["action"] in {"reply", "draft_application", "revise_application"}:
+            return self.finish(data, delivered["notice"])
+        if delivered and decision["action"] == "ask":
+            return self.finish(data, delivered["notice"] + "\n\n后续操作还需要补充信息，请说明接下来要处理的具体事项。", "waiting_input")
+        if decision["action"] in {"ask", "reply"}:
+            return self.finish(data, decision["message"] or "请补充本次求职目标。",
+                               "waiting_input" if decision["action"] == "ask" else "completed")
+        INPUTS[decision["action"]].model_validate(decision["arguments"])
+        return {"data": data, "decision": decision, "route": "execute"}
+
+    def model_write_precheck_enabled(self):
+        """判断是否启用写操作前的模型轻量自审（默认真实模型开启，测试桩可通过参数或环境变量控制）。"""
+        if self._write_precheck is not None:
+            return bool(self._write_precheck)
+        flag = os.getenv("OFFERPILOT_WORKBENCH_PRECHECK", "").strip().lower()
+        if flag in {"0", "false", "no", "off"}:
+            return False
+        if flag in {"1", "true", "yes", "on"}:
+            return True
+        generation = getattr(self.agent, "generation", None)
+        return isinstance(generation, dict) and generation.get("kind") == "live_model"
+
+    def active_lessons(self, data):
+        """返回本轮冻结的脱敏会话经验，保证同一轮内 KV-Cache Tier 2 前缀稳定。"""
+        if not self.session_lessons_enabled:
+            return []
+        lessons = data.get("run_lessons") if "run_lessons" in data else (data.get("lessons") or [])
+        return list(lessons[-MAX_SESSION_LESSONS:])
+
+    def _current_turn_context(self, data):
+        current = next((m for m in reversed(data.get("messages", [])) if m.get("role") == "user"), {"text": ""})
+        instruction, document = split_message(current.get("text", ""), current.get("reference_material"))
+        return RoutingContext(instruction, data.get("job_id"), data.get("material_id"), bool(document),
+                              data.get("previous_status", "idle"), data.get("resume_version_id"), data.get("interview_id"))
+
+    async def precheck_write(self, data, action, args):
+        """写类业务工具执行前两层自审：确定性前置护栏 + 可选轻量模型自审。通过返回 None，拦截返回详情。"""
+        if action not in BUSINESS_TOOLS or BUSINESS_TOOLS[action][2] != "write":
+            return None
+        resolved_args = args
+        if action in {"collect_note", "subscribe_note"}:
+            link = data.get("note_links", {}).get(args.get("url"))
+            if not link:
+                return {"problem": "missing_note_link", "reason": "缺少用户提供的本地小红书笔记链接引用。",
+                        "ask_message": "请粘贴你要收藏或订阅的单条小红书笔记链接。", "lesson": ""}
+            resolved_args = {**args, "url": link}
+        # 本轮已执行过的完全相同写操作走幂等复用，不重复触发写前自审。
+        if fingerprint({"action": action, "args": resolved_args}) in data.get("business_calls", {}):
+            return None
+
+        label = BUSINESS_TOOLS[action][0]
+        source = data.get("source") or {}
+        context = self._current_turn_context(data)
+
+        # 第一层：确定性前置护栏（0 模型开销）
+        if _DEFER_WRITE.search(context.instruction) and "确认执行" not in context.instruction:
+            return {"problem": "deferred_by_user", "reason": "用户当前话语明确表示暂不执行写入操作。",
+                    "ask_message": f"你刚才提到暂不执行「{label}」，本次未提交写入。确认需要执行时告诉我即可。",
+                    "lesson": f"用户表达暂不执行时，不要直接调用「{label}」，应先确认或打开对应界面。"}
+
+        if action in {"enqueue_jobs", "prepare_greetings"} and (source.get("coverage") or {}).get("complete"):
+            jobs_by_id = {j["id"]: j for j in source.get("jobs", [])}
+            unknown = [jid for jid in args.get("ids", []) if jid not in jobs_by_id]
+            if unknown:
+                return {"problem": "unknown_job_id", "reason": "目标岗位编号不在当前岗位池中。",
+                        "ask_message": f"执行「{label}」前发现所选岗位不在当前岗位池中，请先查看岗位池并确认要处理的岗位。",
+                        "lesson": f"调用「{label}」前须先确认岗位编号来自当前岗位池。"}
+            if action == "enqueue_jobs":
+                blocked_jobs = [jobs_by_id[jid] for jid in args.get("ids", []) if jobs_by_id[jid].get("risk", {}).get("blocks_queue")]
+                if blocked_jobs:
+                    names = "、".join(f"{j.get('company') or ''} {j.get('title') or ''}".strip() or "目标岗位" for j in blocked_jobs[:3])
+                    return {"problem": "risk_blocked_job", "reason": "所选岗位已被风险规则阻断入队。",
+                            "ask_message": f"「{names}」触发了岗位风险拦截规则，无法直接加入申请队列。请先在岗位池核实风险或改选其他岗位。",
+                            "lesson": "不要将触发风险阻断（blocks_queue）的岗位直接加入申请队列。"}
+
+        if action == "start_version_interview":
+            vid = args.get("resume_version_id")
+            if vid and vid not in self.records.existing("resume", {vid}):
+                return {"problem": "unknown_resume_version", "reason": "指定的正式简历版本不存在。",
+                        "ask_message": "未找到对应的已保存简历版本，请先列出已有简历版本并选择要练习的版本。",
+                        "lesson": "基于简历版本开始面试前，须先用 resume_versions 核实真实版本编号。"}
+
+        if action == "export_calendar":
+            mails = source.get("mails") or []
+            if mails and len(mails) < 30 and args.get("mail_id") not in {m.get("id") for m in mails}:
+                return {"problem": "unknown_mail_id", "reason": "指定的 HR 邮件记录不存在。",
+                        "ask_message": "未在当前 HR 记录中找到对应邮件，请先查看 HR 记录后确认要生成日历的面试邀请。",
+                        "lesson": "生成面试日历前须先核实 mail_id 来自当前 HR 记录。"}
+
+        # 第二层：可选轻量模型自审（仅在真实模型或显式开启时执行；异常按 fail-closed 降级为 ask）
+        if not self.model_write_precheck_enabled():
+            return None
+        known_ids = {
+            "job_ids": [j["id"] for j in source.get("jobs", [])[:30]],
+            "mail_ids": [m.get("id") for m in source.get("mails", [])[:20] if m.get("id")],
+            "resume_version_ids": [r.get("resume_version_id") for r in self.records.list("resume")[:20] if r.get("resume_version_id")],
+            "note_link_references": list(data.get("note_links", {})),
+            "interview_id": data.get("interview_id"),
+        }
+        recent_messages = [m for m in data.get("messages", []) if not m.get("state")][-4:]
+        precheck_input = {
+            "turn_context": context.model_fields(),
+            "action": action,
+            "action_label": label,
+            "arguments": args,
+            "known_ids": known_ids,
+            "recent_messages": recent_messages,
+            "workspace_progress": self.workspace_progress(data),
+        }
+        lessons = self.active_lessons(data)
+        if lessons:
+            precheck_input["session_lessons"] = lessons
+        try:
+            verdict = WritePrecheck.model_validate(await self.agent.decide("workbench_precheck", redact(precheck_input)))
+        except (ModelError, ValidationError):
+            return {"problem": "precheck_unavailable", "reason": "写操作前置复核服务暂不可用。",
+                    "ask_message": f"执行「{label}」前的安全复核暂未完成，本次未提交写入。请确认是否继续执行该操作。",
+                    "lesson": ""}
+        if verdict.allow:
+            self.emit(data, "write_precheck_passed", f"已通过「{label}」写前自审", tool=action)
+            return None
+        ask = verdict.ask_message.strip() or f"执行「{label}」前需要你先确认：{verdict.reason.strip()}"
+        return {"problem": "precheck_rejected", "reason": verdict.reason.strip(), "ask_message": ask,
+                "lesson": verdict.lesson.strip() or f"执行「{label}」前需确认：{verdict.reason.strip()}"}
+
+    async def reflect_tool_failure(self, data, action, args, result):
+        """对可恢复的工具失败/空结果执行一次受限反思，返回结构化裁决或 None（失败安全回退）。"""
+        context = self._current_turn_context(data)
+        reflect_input = {
+            "turn_context": context.model_fields(),
+            "failed_action": action,
+            "failed_arguments": args,
+            "failure": {
+                "kind": result.get("failure_kind", "tool_error"),
+                "message": result.get("needs_input", ""),
+                "http_status": result.get("http_status"),
+            },
+            "recent_observations": data.get("observations", [])[-4:],
+            "available_tools": list(INPUTS),
+            "workspace_progress": self.workspace_progress(data),
+        }
+        lessons = self.active_lessons(data)
+        if lessons:
+            reflect_input["session_lessons"] = lessons
+        try:
+            return ToolReflection.model_validate(
+                await self.agent.decide("workbench_reflect", redact(reflect_input))
+            ).model_dump()
+        except (ModelError, ValidationError):
+            return None
+
+    async def language_decision(self, data, context, document):
+        if context.requests_jd_summary():
+            result = await self.model_decide("workbench_jd_summary", redact({
+                "turn_context": context.model_fields(), "reference_material": document,
+            }), data)
+            return {"action": "reply", "message": result["message"], "arguments": {}}
+        job, _ = self.selected(data)
         progress = self.workspace_progress(data)
-        decision = Decision.model_validate(await self.model_decide("workbench_decide", redact({
-            "messages": [m for m in data["messages"] if not m.get("state")][-12:], "job": job, "material_id": data.get("material_id"),
+        if progress["selected_job"] and progress["selected_material"]:
+            progress.pop("has_profile_name")
+        messages = []
+        for message in [m for m in data["messages"] if not m.get("state")][-12:]:
+            if message["role"] == "user":
+                instruction, document = split_message(message["text"], message.get("reference_material"))
+                message = {**message, "text": instruction}
+                if document:
+                    message["reference_material"] = document
+            messages.append(message)
+        payload = {
+            "turn_context": context.model_fields(), "messages": messages, "job": job, "material_id": context.material_id,
             "profile_confirmed": progress["profile_confirmed"],
             "workspace_progress": progress,
             "artifacts": [{"id": a["id"], "kind": a["kind"], "revision": a["revision"]} for a in data["artifacts"][-2:]],
             "tools": list(INPUTS), "capabilities": [{"id": r[0], "label": r[1]} for r in CAPABILITIES],
             "resume_version_id": data.get("resume_version_id"), "interview_id": data.get("interview_id"),
             "note_link_references": list(data.get("note_links", {})),
-            "observations": data["observations"]}), data)).model_dump(exclude_none=True)
-        if decision["action"] in {"ask", "reply"}:
-            return self.finish(data, decision["message"] or "请补充本次求职目标。",
-                               "waiting_input" if decision["action"] == "ask" else "completed")
-        if decision["action"] in {"draft_application", "revise_application"} and any(
-                item["tool"] in {"draft_application", "revise_application"} and item["result"].get("artifacts")
-                for item in data["observations"]):
-            return self.finish(data, "简历和招呼语草稿已准备，请核对内容；需要调整时可继续提出修改，保存正式版本仍需确认。")
-        INPUTS[decision["action"]].model_validate(decision["arguments"])
-        return {"data": data, "decision": decision, "route": "execute"}
+            "observations": data["observations"],
+        }
+        lessons = self.active_lessons(data)
+        if lessons:
+            payload["session_lessons"] = lessons
+        return await self.model_decide("workbench_decide", redact(payload), data)
 
     async def execute(self, state):
         data, decision = deepcopy(state["data"]), state["decision"]
         action, args = decision["action"], decision["arguments"]
         data["steps"] += 1
+        blocked = await self.precheck_write(data, action, args)
+        if blocked is not None:
+            data["observations"].append({"tool": action, "blocked_by": "write_precheck", "reason": redact(blocked["reason"])})
+            self.emit(data, "write_precheck_blocked", f"写前自审拦截了 {action}：{redact(blocked['reason'])}",
+                      tool=action, problem=blocked["problem"])
+            if self.session_lessons_enabled and blocked.get("lesson"):
+                record_lesson(data, source="write_precheck", action=action, problem=blocked["problem"], lesson=blocked["lesson"])
+            delivered = delivered_draft(data)
+            message = (delivered["notice"] + "\n\n" if delivered else "") + blocked["ask_message"]
+            return self.finish(data, message, "waiting_input")
         self.emit(data, "tool_started", "正在执行 " + action, tool=action)
         self.put(data)
         result = await self.tool(data, action, args)
@@ -723,12 +1064,44 @@ class WorkbenchWorkflow:
         data["observations"].append({"tool": action, "result": redact(result)})
         self.emit(data, "tool_completed", "已完成 " + action, tool=action)
         if data.get("pending"):
+            delivered = delivered_draft(data)
+            if delivered:
+                data["messages"].append({"role": "assistant", "text": redact(delivered["notice"])})
             data["status"] = "waiting_approval"
             self.emit(data, "waiting_approval", "请核对具体内容后确认")
             self.put(data)
             return {"data": data, "route": "approval"}
         if result.get("needs_input"):
-            return self.finish(data, result["needs_input"], "waiting_input")
+            if (result.get("recoverable") is True and self.tool_reflections > 0
+                    and data.get("reflections", 0) < self.tool_reflections and data["steps"] < 12):
+                reflection = await self.reflect_tool_failure(data, action, args, result)
+                if reflection is not None:
+                    data["reflections"] = data.get("reflections", 0) + 1
+                    self.emit(data, "tool_reflected", f"已复盘 {action}：{redact(reflection['diagnosis'])}",
+                              tool=action, verdict=reflection["verdict"])
+                    if self.session_lessons_enabled and reflection.get("lesson"):
+                        record_lesson(data, source="tool_reflection", action=action,
+                                      problem=result.get("failure_kind", "tool_error"), lesson=reflection["lesson"])
+                    if reflection["verdict"] in {"retry_adjusted", "switch_strategy"}:
+                        data["observations"].append({
+                            "tool": "_reflection",
+                            "after_tool": action,
+                            "failed_arguments": redact(args),
+                            "verdict": reflection["verdict"],
+                            "diagnosis": redact(reflection["diagnosis"]),
+                            "next_guidance": redact(reflection["next_guidance"]),
+                        })
+                        self.put(data)
+                        return {"data": data, "route": "decide"}
+                    delivered = delivered_draft(data)
+                    ask_text = reflection["user_question"].strip() or result["needs_input"]
+                    message = (delivered["notice"] + "\n\n" if delivered else "") + ask_text
+                    return self.finish(data, message, "waiting_input")
+            delivered = delivered_draft(data)
+            message = (delivered["notice"] + "\n\n" if delivered else "") + result["needs_input"]
+            return self.finish(data, message, "waiting_input")
+        if action in {"draft_application", "revise_application"} and result.get("artifacts") and not args.get("continue_after_draft"):
+            return self.finish(data, result["notice"])
         self.put(data)
         return {"data": data, "route": "decide"}
 
@@ -831,7 +1204,17 @@ class WorkbenchWorkflow:
                     headers={"Authorization": "Bearer " + self.token},
                     json={"mode": self.mode, "tool": action, "arguments": args, "operation_id": operation_id})
             if response.status_code != 200:
-                return {"needs_input": response.json().get("error", "业务未完成，请在工作区查看状态后继续。")}
+                try:
+                    error_msg = response.json().get("error", "业务未完成，请在工作区查看状态后继续。")
+                except Exception:
+                    error_msg = "业务未完成，请在工作区查看状态后继续。"
+                return {
+                    "needs_input": error_msg,
+                    "tool_error": True,
+                    "failure_kind": "business_http_error",
+                    "http_status": response.status_code,
+                    "recoverable": response.status_code not in {401, 403},
+                }
             value = response.json()
             result = value["result"]
             data["source"] = value["source"]
@@ -907,13 +1290,23 @@ class WorkbenchWorkflow:
             jobs = [j for j in source.get("jobs", []) if (not query or query in json.dumps(j, ensure_ascii=False).lower())
                     and (not city or city in str(j.get("city", "")))]
             if not jobs:
-                return {"needs_input": "已有岗位中未找到符合条件的结果。可调整条件，或前往求职主线录入/采集岗位。"}
+                return {
+                    "needs_input": "已有岗位中未找到符合条件的结果。可调整条件，或前往求职主线录入/采集岗位。",
+                    "tool_error": True,
+                    "failure_kind": "empty_search" if action == "search_jobs" else "empty_recommend",
+                    "recoverable": True,
+                }
             candidates = jobs[:30]
             if action == "search_jobs":
                 return {"items": candidates[:args.get("limit", 3)], "matched": len(jobs)}
             candidates = [j for j in candidates if not j.get("risk", {}).get("blocks_queue")]
             if not candidates:
-                return {"needs_input": "符合条件的候选岗位均被现有风险规则拦截，请核实或选择其他岗位。"}
+                return {
+                    "needs_input": "符合条件的候选岗位均被现有风险规则拦截，请核实或选择其他岗位。",
+                    "tool_error": True,
+                    "failure_kind": "risk_filtered_recommend",
+                    "recoverable": True,
+                }
             result = Recommendations.model_validate(await self.model_decide("workbench_recommend", redact({
                 "candidates": candidates, "profile": source.get("profile"), "limit": args.get("limit", 3)}), data)).model_dump()
             by_id = {j["id"]: j for j in candidates}
@@ -930,10 +1323,106 @@ class WorkbenchWorkflow:
                 raise ValueError("Only the current source-bound revision may be saved")
             if self.mode != "user":
                 return {"needs_input": "演示草稿不能保存为个人简历版本。"}
+            basic = (source.get("private_profile") or {}).get("basic") or {}
+            if not (basic.get("name") or "").strip():
+                return {"needs_input": "草稿已保留。保存正式简历版本前，请在个人资料中补充姓名，再重新生成并核对署名版本。"}
             self.pending(data, "save_resume", {"artifact_id": artifact["id"], "revision": artifact["revision"], "text": artifact["text"]},
                          {"artifact_id": artifact["id"]})
             return {"proposal": "save_resume"}
         raise ValueError("Tool is not allowed")
+
+    async def draft_review_reason(self, review_input):
+        # An invalid review cannot authorize delivery. Locate the uncertain text for the user.
+        try:
+            detail = DraftReviewReason.model_validate(await self.agent.decide("workbench_review_reason", review_input))
+        except (ModelError, ValidationError):
+            detail = None
+        if detail and detail.excerpt.strip() and readable_reason(detail.reason):
+            excerpt = detail.excerpt.strip()
+            draft = review_input["draft"]
+            sections = [(f"简历要点第 {i} 条", b["text"]) for i, b in enumerate(draft["bullets"], 1)]
+            for section, text in [*sections, ("招呼语", draft["greeting"])]:
+                if excerpt in text:
+                    return draft_issue(section, "unverified_excerpt",
+                                       f"{section}中的「{excerpt}」未能取得有效的事实核对结论，请对照原始经历核实。",
+                                       excerpt=excerpt, detail=detail.reason.strip())
+        # 核对器没有给出可定位的意见：没有可执行的改稿依据，不做盲目重写。
+        return draft_issue("", "unlocated", "核对器没有给出可核实的具体原因。请对照已确认的经历，核实简历要点和招呼语中的表述后重试。",
+                           revisable=False)
+
+    async def check_draft(self, review_input, sections):
+        """语义事实核对；通过返回 None，否则返回结构化问题（供改稿闭环与用户提示共用）。"""
+        facts = {c["claim_id"]: c["text"] for c in review_input["confirmed_claims"]}
+        evidence = {}
+        for ref, fact in facts.items():
+            for span in re.findall(r"[^。！？\n]+[。！？]?", fact):
+                if span.strip():
+                    evidence[f"E{len(evidence) + 1}"] = {"claim_id": ref, "text": span.strip()}
+        review_input = {**review_input, "evidence": evidence}
+        for _ in range(2):
+            try:
+                review = DraftReview.model_validate(await self.agent.decide("workbench_review", review_input))
+            except ModelError:
+                return draft_issue("", "review_unavailable", "核对服务未能返回有效结论。请稍后重试事实核对。", revisable=False)
+            except ValidationError:
+                continue
+            if len(review.bullets) != len(sections) - 1:
+                continue
+            verified = 0
+            for (section, text, refs), check in zip(sections, [*review.bullets, review.greeting]):
+                if check.verdict == "supported":
+                    if all(key in evidence for key in check.evidence_ids):
+                        verified += {evidence[key]["claim_id"] for key in check.evidence_ids} == set(refs)
+                    continue
+                quote = check.excerpt.strip()
+                if re.search(r"[^\W_]", quote) and quote in text:
+                    if check.verdict == "job_mismatch":
+                        return draft_issue(section, "job_mismatch", f"{section}中的「{quote}」与所选岗位资料不符，请核对岗位原文。",
+                                           excerpt=quote)
+                    support = "；".join(facts[ref] for ref in refs)
+                    gap = {"job_only": "岗位要求无法证明这段个人经历", "unsupported": "缺少所引经历的支持",
+                           "uncertain": "无法由所引经历确认"}[check.verdict]
+                    return draft_issue(section, check.verdict, f"{section}中的「{quote}」{gap}。所引经历为「{support}」。",
+                                       excerpt=quote, claim_ids=list(refs))
+            if verified == len(sections):
+                return None
+        return await self.draft_review_reason(review_input)
+
+    async def verify_draft(self, value, by_id, job, claims):
+        """确定性闸门 + 场景核验 + 语义核对；返回第一个问题或 None。"""
+        sections = [(f"简历要点第 {i} 条", b["text"], b["claim_ids"]) for i, b in enumerate(value["bullets"], 1)]
+        sections.append(("招呼语", value["greeting"], value["greeting_claim_ids"]))
+        job_context = "\n".join(filter(None, [job.get("title"), job.get("raw_text")]))
+        numbers = lambda s: set(re.findall(r"\d+(?:[.,]\d+)*(?:\s*(?:%|％|倍|万|亿))?", s))
+        for section, text, refs in sections:
+            if not refs or not set(refs).issubset(by_id):
+                return draft_issue(section, "unknown_claim", f"{section}引用的经历在本次已确认材料中找不到。请核对该条经历的来源。")
+            support = "\n".join(by_id[ref]["text"] for ref in refs)
+            extra_numbers = numbers(text) - numbers(support)
+            if extra_numbers:
+                return draft_issue(section, "unsupported_number", f"{section}包含已引用经历未能佐证的数字。请核对原始数据或去掉该数字。",
+                                   excerpt="、".join(sorted(extra_numbers)), claim_ids=list(refs))
+            if redact(text) != text:
+                return draft_issue(section, "contact_info", f"{section}包含联系方式或敏感信息。请移除后再生成。")
+            inflated = [word for word in ("主导", "独立", "牵头") if word in text and word not in support]
+            if inflated:
+                return draft_issue(section, "role_inflation", f"{section}对个人职责的描述超出了已引用的经历。请核对实际分工。",
+                                   excerpt="、".join(inflated), claim_ids=list(refs))
+            misplaced = job_scenario_in_experience(text, support, job_context)
+            if misplaced:
+                cited_facts = [by_id[ref]["text"] for ref in refs]
+                try:
+                    evidence = ProjectScenarioEvidence.model_validate(await self.agent.decide("workbench_project_scenario",
+                        redact({"scenario": misplaced, "cited_facts": cited_facts}))).quote.strip()
+                except (ValidationError, ModelError):
+                    return draft_issue(section, "scenario_check_unavailable",
+                                       f"未能完成{section}中「{misplaced}」的项目来源核对，请稍后重试。", revisable=False)
+                if not re.search(r"[^\W_]", evidence) or not any(evidence in fact for fact in cited_facts):
+                    return draft_issue(section, "job_scenario",
+                                       f"{section}中的「{misplaced}」把岗位场景写成了个人实践。请使用所引项目经历能够证明的场景。",
+                                       excerpt=misplaced, claim_ids=list(refs))
+        review_input = redact({"confirmed_claims": claims, "job": job, "draft": value})
+        return await self.check_draft(review_input, sections)
 
     async def draft(self, data, args):
         job, material = self.selected(data)
@@ -942,35 +1431,64 @@ class WorkbenchWorkflow:
             return {"needs_input": "请先选择一个目标岗位。"}
         if not material:
             return {"needs_input": "请选择已确认材料，或在当前对话上传/粘贴经历并确认。"}
-        if not profile.get("truth_confirmed") or not profile.get("basic", {}).get("name"):
-            return {"needs_input": "请补充个人资料并确认真实性，至少填写姓名。"}
+        if not profile.get("truth_confirmed"):
+            return {"needs_input": "请先确认个人资料的真实性，再生成申请草稿。"}
         previous = next((a for a in reversed(data["artifacts"]) if a["kind"] == "resume"), None)
         previous_greeting = next((a for a in reversed(data["artifacts"]) if a["kind"] == "greeting"), None)
-        claims = material["claims"]
-        value = ApplicationDraft.model_validate(await self.model_decide("workbench_draft", redact({
-            "job": job, "confirmed_claims": claims, "instruction": args.get("instruction", ""),
-            "profile": data["source"].get("profile"), "previous_bullets": previous.get("bullets") if previous else None}), data)).model_dump()
-        if value["new_facts"]:
-            return {"needs_input": "以下内容需要补充原始材料并确认，当前草稿未修改：" + "；".join(value["new_facts"])}
+        claims = [{k: c[k] for k in ("claim_id", "text")} for c in material["claims"]]
         by_id = {c["claim_id"]: c for c in claims}
-        for text, refs in [(b["text"], b["claim_ids"]) for b in value["bullets"]] + [(value["greeting"], value["greeting_claim_ids"])]:
-            if not refs or not set(refs).issubset(by_id):
-                raise ValueError("Unknown claim reference")
-            support = "\n".join(by_id[ref]["text"] for ref in refs)
-            numbers = lambda s: set(re.findall(r"\d+(?:[.,]\d+)*(?:\s*(?:%|％|倍|万|亿))?", s))
-            if not numbers(text).issubset(numbers(support)) or redact(text) != text:
-                raise ValueError("Unsupported numeric claim or contact data")
-            if any(word in text and word not in support for word in ("主导", "独立", "牵头")):
-                raise ValueError("Responsibility escalation")
-        review = DraftReview.model_validate(await self.agent.decide("workbench_review", redact({
-            "confirmed_claims": claims, "job": job, "draft": value}))).model_dump()
-        if not review["supported"] or review["issues"]:
+        # 保持与改稿轮次完全一致的稳定前缀（job / confirmed_claims / profile / previous_bullets / session_lessons），便于复用 KV-Cache
+        base_request = {"job": job, "confirmed_claims": claims, "instruction": args.get("instruction", ""),
+                        "profile": data["source"].get("profile"), "previous_bullets": previous.get("bullets") if previous else None}
+        lessons = self.active_lessons(data)
+        if lessons:
+            base_request["session_lessons"] = lessons
+
+        def persist_draft_lessons(records):
+            if not self.session_lessons_enabled:
+                return
+            for item in records:
+                summary = draft_lesson_summary(item["issue"])
+                if summary:
+                    record_lesson(data, source="draft_review", action="draft_application",
+                                  problem=item["issue"]["problem"], lesson=summary)
+
+        def rejected(issue, revisions):
+            persist_draft_lessons(trace)
             data["draft_check_binding"] = self.binding(data)
-            return {"needs_input": "草稿的语义核对未通过，原草稿保留：" + "；".join(review["issues"] or ["证据支持仍需核对"])}
+            state = "已保留上一版草稿。" if previous else "本次未生成草稿。"
+            note = f"已按核对意见自动修改 {revisions} 次仍未通过，" if revisions else ""
+            return {"needs_input": "事实核对未通过。" + note + state + "\n" + issue["message"]}
+
+        feedback, trace, value = [], [], None
+        for round_index in range(self.draft_revisions + 1):
+            request = dict(base_request)
+            if round_index:
+                request.update(rejected_draft={"bullets": value["bullets"], "greeting": value["greeting"],
+                                               "greeting_claim_ids": value["greeting_claim_ids"]},
+                               revision_feedback=list(feedback), revision_round=round_index)
+            value = ApplicationDraft.model_validate(await self.model_decide("workbench_draft", redact(request), data)).model_dump()
+            if value["new_facts"]:
+                if round_index == 0:
+                    return {"needs_input": "以下内容需要补充原始材料并确认，当前草稿未修改：" + "；".join(value["new_facts"])}
+                # 改稿只能收紧表述；改稿时冒出新事实视为改稿失败，沿用上一轮核对结论。
+                return rejected(trace[-1]["issue"], round_index)
+            issue = await self.verify_draft(value, by_id, job, claims)
+            if issue is None:
+                break
+            trace.append({"round": round_index, "issue": issue})
+            if not issue["revisable"] or round_index >= self.draft_revisions:
+                return rejected(issue, round_index)
+            feedback.append(revision_guidance(issue))
+            label = issue["section"] or "草稿"
+            self.emit(data, "draft_revising", f"事实核对发现{label}存在问题，正在按核对意见自动修改（第 {round_index + 1} 次）",
+                      section=issue["section"], problem=issue["problem"])
+            self.put(data)
+        persist_draft_lessons(trace)
         if self.career is None:
             raise ValueError("Personal draft service is unavailable")
-        base = self.career.draft({"material_id": material["material_id"], "profile": profile})
-        original_lines = {"- " + (c.get("pillar", "") + "：" if material.get("project_name") and c.get("pillar") else "") + c["text"] for c in claims}
+        base = self.career.draft({"material_id": material["material_id"], "profile": profile}, allow_unnamed=True)
+        original_lines = {"- " + (c.get("pillar", "") + "：" if material.get("project_name") and c.get("pillar") else "") + c["text"] for c in material["claims"]}
         lines, inserted = [], False
         for line in base["markdown"].splitlines():
             if line in original_lines:
@@ -983,9 +1501,13 @@ class WorkbenchWorkflow:
             raise ValueError("Source draft structure changed")
         markdown = "\n".join(lines).strip() + "\n"
         revision = 1 + sum(a["kind"] == "resume" for a in data["artifacts"])
+        review = {"supported": True, "issues": [], "scope": "model_semantic_check_pending_human_review",
+                  "self_revisions": len(trace),
+                  "revision_trace": [{"round": t["round"], "section": t["issue"]["section"], "problem": t["issue"]["problem"]}
+                                     for t in trace]}
         shared = {"revision": revision, "binding": self.binding(data), "job_snapshot": {**deepcopy(job), "role": job.get("title", ""), "jd": job.get("raw_text", "")},
                   "material_id": material["material_id"], "generation": deepcopy(self.agent.generation),
-                  "review": {**review, "scope": "model_semantic_check_pending_human_review"}, "created_at": now()}
+                  "review": review, "created_at": now()}
         data["artifacts"].extend([
             {**shared, "id": "artifact_" + uuid.uuid4().hex, "kind": "resume", "text": markdown,
              "bullets": value["bullets"], "source_map": value["bullets"],
@@ -994,5 +1516,9 @@ class WorkbenchWorkflow:
              "source_map": value["greeting_claim_ids"], "delivery_status": "not_synced_not_sent",
              "diff": "\n".join(difflib.unified_diff((previous_greeting["text"] if previous_greeting else "").splitlines(),
                  value["greeting"].splitlines(), fromfile="修改前", tofile="当前草稿", lineterm=""))}])
-        return {"artifacts": [{"id": a["id"], "kind": a["kind"], "revision": revision} for a in data["artifacts"][-2:]],
-                "notice": "草稿已准备，事实来源与差异可查看；语义仍待人工复核，未发送。"}
+        resume, greeting = data["artifacts"][-2:]
+        points = "\n".join("- " + bullet["text"] for bullet in resume["bullets"])
+        revised = f"已按事实核对意见自动修改 {len(trace)} 次，修改后重新核对通过。\n" if trace else ""
+        notice = f"简历要点\n{points}\n\n招呼语\n{greeting['text']}\n\n{revised}草稿已生成，待你核对。"
+        return {"artifacts": [{"id": a["id"], "kind": a["kind"], "revision": revision} for a in (resume, greeting)],
+                "notice": notice}

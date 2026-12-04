@@ -7,7 +7,7 @@ from unittest.mock import patch
 import httpx
 
 from interview_agent.evaluation import evaluate
-from interview_agent.langfuse_monitor import LangfuseTrace, status
+from interview_agent.langfuse_monitor import LangfuseTrace, status, trace_workbench_run
 from interview_agent.model_adapter import ModelAdapter
 from interview_agent.observability import AgentTrace, capture_content
 
@@ -108,6 +108,72 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("schema_valid", "".join(requests))
         finally:
             lf.shutdown()
+
+    async def test_concurrent_workbench_runs_export_separate_observation_trees(self):
+        from langfuse import Langfuse
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+        exporter = InMemorySpanExporter()
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"successes": [], "errors": []}))
+        lf = Langfuse(public_key="synthetic-workbench-tree", secret_key="synthetic", base_url="https://example.invalid",
+                      tracer_provider=TracerProvider(), span_exporter=exporter,
+                      httpx_client=httpx.Client(transport=transport))
+        stages = ("workbench_decide", "workbench_draft", "workbench_review")
+        both_started = asyncio.Barrier(2)
+
+        async def run_workbench():
+            with trace_workbench_run():
+                await both_started.wait()
+                for stage in stages:
+                    trace = AgentTrace(stage, {"resume": PRIVATE}, {})
+                    await trace.start()
+                    await trace.finish({"text": PRIVATE})
+
+        try:
+            with patch.dict(os.environ, ENV), patch("interview_agent.langfuse_monitor.client", return_value=lf):
+                await asyncio.gather(run_workbench(), run_workbench())
+                outside = AgentTrace("intent", {}, {})
+                await outside.start()
+                await outside.finish(INTENT)
+                lf.flush()
+            spans = exporter.get_finished_spans()
+            roots = [span for span in spans if span.name == "agent.workbench_run"]
+            self.assertEqual(len(roots), 2)
+            self.assertEqual(len({root.context.trace_id for root in roots}), 2)
+            for root in roots:
+                self.assertIsNone(root.parent)
+                children = [span for span in spans if span.context.trace_id == root.context.trace_id and span != root]
+                self.assertCountEqual([span.name for span in children], ["agent." + stage for stage in stages])
+                for child in children:
+                    self.assertEqual(child.parent.span_id, root.context.span_id)
+                    self.assertLessEqual(root.start_time, child.start_time)
+                    self.assertLessEqual(child.end_time, root.end_time)
+            standalone = next(span for span in spans if span.name == "agent.intent")
+            self.assertIsNone(standalone.parent)
+            self.assertNotIn(standalone.context.trace_id, {root.context.trace_id for root in roots})
+            self.assertNotIn(PRIVATE, str([span.attributes for span in spans]))
+        finally:
+            lf.shutdown()
+
+    async def test_model_cancellation_ends_the_observation(self):
+        client = FakeClient()
+        entered_model = asyncio.Event()
+
+        async def wait_for_cancellation(*args, **kwargs):
+            entered_model.set()
+            await asyncio.Future()
+
+        with patch.dict(os.environ, ENV), patch("interview_agent.langfuse_monitor.client", return_value=client):
+            adapter = ModelAdapter({"STEP_API_KEY": "synthetic"})
+            with patch.object(adapter, "_decide_untraced", side_effect=wait_for_cancellation):
+                task = asyncio.create_task(adapter.decide("intent", {}))
+                await entered_model.wait()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertTrue(client.span.ended)
+            self.assertIn({"name": "execution_success", "value": 0.0}, client.span.events)
 
 
 class EvaluationTests(unittest.TestCase):

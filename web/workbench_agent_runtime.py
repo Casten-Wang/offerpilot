@@ -103,7 +103,7 @@ def dispatch(method, path, query, payload=None):
             return upstream(mode, method, target + "/retry-material", {**payload, "source": workspace(mode)}), 202
         if operation == "context" and payload and not set(payload) - {"job_id", "material_id", "resume_version_id", "interview_id"}:
             return upstream(mode, method, target + "/context", {"context": payload, "source": workspace(mode)}), 200
-        if operation == "messages" and not set(payload) - {"event_id", "text", "job_id", "material_id", "resume_version_id", "interview_id"}:
+        if operation == "messages" and not set(payload) - {"event_id", "text", "reference_material", "job_id", "material_id", "resume_version_id", "interview_id"}:
             return upstream(mode, method, target + "/messages", {"event": payload, "source": workspace(mode)}), 202
         if operation == "approvals" and not set(payload) - {"approval_id", "approved", "claim_ids"}:
             return upstream(mode, method, target + "/approvals", {"decision": payload, "source": workspace(mode)}), 202
